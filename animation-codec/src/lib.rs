@@ -157,11 +157,9 @@ fn pose<D: Dom>(
     if weight != 1.0 {
         sample["weight"] = json!(weight);
     }
-    // Pose.MaskWeight does not serialize: rbx_binary drops it from files.
-    let mask_weight = number(&node, "MaskWeight", 0.0)?;
-    if mask_weight != 0.0 {
-        sample["mask_weight"] = json!(mask_weight);
-    }
+    // Pose.MaskWeight is PropertySerialization::DoesNotSerialize, so decoded
+    // files omit it; packed.rs and animation_clip.rs keep sparse runtime
+    // mask_weight support for RegisterAnimationClip.
     for key in ["EasingStyle", "EasingDirection"] {
         let value = enumeration(&node, key)?;
         if !value.is_null() && value != 0 {
@@ -994,5 +992,44 @@ mod tests {
         assert_eq!(validate_container(&bytes), Err("expansion_limit"));
         bytes[40..44].copy_from_slice(&40u32.to_le_bytes());
         assert_eq!(validate_container(&bytes), Err("truncated_chunk"));
+    }
+
+    #[test]
+    fn lean_readers_omit_nonserialized_pose_mask_weight_in_binary_and_xml() {
+        let clip = InstanceBuilder::new("KeyframeSequence").with_child(
+            InstanceBuilder::new("Keyframe")
+                .with_property("Time", 0.5f32)
+                .with_child(
+                    InstanceBuilder::new("Pose")
+                        .with_name("Root")
+                        .with_property("Weight", 0.5f32)
+                        .with_property("MaskWeight", 0.25f32),
+                ),
+        );
+        let binary_out = decode_authored(clip).unwrap();
+        let binary_pose = &binary_out["keyframes"][0]["poses"][0];
+        assert_eq!(binary_pose["weight"], 0.5);
+        assert!(binary_pose.get("mask_weight").is_none());
+
+        let xml = br#"<roblox version="4">
+<Item class="KeyframeSequence" referent="seq">
+<Properties><string name="Name">MaskWeightXml</string></Properties>
+<Item class="Keyframe" referent="kf">
+<Properties><float name="Time">0.5</float></Properties>
+<Item class="Pose" referent="pose">
+<Properties><string name="Name">Root</string><float name="Weight">0.5</float><float name="MaskWeight">0.25</float></Properties>
+</Item></Item></Item></roblox>"#;
+        let tree = lean::read_xml(xml).unwrap();
+        let reference = decode_dom(&rbx_xml::from_reader_default(&xml[..]).unwrap(), &mut None).unwrap();
+        let xml_out = decode(xml).unwrap();
+        assert_eq!(decode_dom(&tree, &mut None).unwrap(), reference);
+        assert_eq!(xml_out, reference);
+        let xml_pose = &xml_out["keyframes"][0]["poses"][0];
+        assert_eq!(xml_pose["weight"], 0.5);
+        assert!(xml_pose.get("mask_weight").is_none());
+
+        let (packed_clip, len) = decode_packed(xml).unwrap();
+        assert_eq!(packed::expand(&packed_clip).unwrap(), xml_out);
+        assert_eq!(len, packed::encoded_len(&xml_out));
     }
 }
