@@ -338,41 +338,76 @@ int rove_vm_getprotos(lua_State* L) {
     return 1;
 }
 
+bool is_hook_forwarder(const CallInfo* frame) {
+    return isLua(frame) && frame->p != nullptr &&
+        (frame->p->execflags & PEF_HOOK_FORWARD) != 0;
+}
+
 // Debug stack access is defined over the VM register slots in a running Luau
 // frame, including temporary registers without source-level local names.
 // A stack level counted the way scripts see it: hookfunction's forwarding
 // stubs are not frames of their own (an executor that hooks in place has
 // none), so level 2 inside a hook is the hooked function's caller (sUNC
 // debug.getstack/setstack on a hooked game function).
-int effective_level(lua_State* L, int level) {
-    int seen = 0;
+int effective_level(lua_State* target, int level) {
+    const ptrdiff_t depth = target->ci - target->base_ci;
     int distance = 0;
-    while (seen < level) {
+    while (distance < depth && is_hook_forwarder(target->ci - distance))
         ++distance;
-        if (distance >= L->ci - L->base_ci)
+    int seen = 0;
+    while (seen < level && distance < depth) {
+        ++distance;
+        if (distance >= depth)
             return distance;
-        const CallInfo* frame = L->ci - distance;
-        const bool forwarder = isLua(frame) && isLfunction(frame->func) &&
-            (clvalue(frame->func)->l.p->execflags & PEF_HOOK_FORWARD) != 0;
-        if (!forwarder)
+        if (!is_hook_forwarder(target->ci - distance))
             ++seen;
     }
     return distance;
 }
 
-CallInfo* checked_stack_frame(lua_State* L, int level_argument) {
-    const int level = effective_level(L, checked_index(L, level_argument, 1));
-    if (level >= L->ci - L->base_ci) {
+CallInfo* checked_stack_frame(
+    lua_State* L,
+    lua_State* target,
+    int level_argument,
+    int* out_distance = nullptr
+) {
+    const int level = checked_index(L, level_argument, 0);
+    if (target != L) {
+        const int status = lua_costatus(L, target);
+        if (status == LUA_COFIN || status == LUA_COERR) {
+            luaL_error(L, "stack level out of range");
+            return nullptr;
+        }
+    }
+    const int distance = effective_level(target, level);
+    if (distance >= target->ci - target->base_ci) {
         luaL_error(L, "stack level out of range");
         return nullptr;
     }
 
-    CallInfo* frame = L->ci - level;
+    CallInfo* frame = target->ci - distance;
     if (!isLua(frame) || (frame->flags & LUA_CALLINFO_NATIVE)) {
         luaL_error(L, "interpreted Luau frame required");
         return nullptr;
     }
+    if (out_distance)
+        *out_distance = distance;
     return frame;
+}
+
+// Upper bound of inspectable/writable slots for `frame`. On another thread
+// (`target != L`), slots at or above `target->top` are unmarked by GC and
+// wiped by `clearstack`, and slots at or above `(frame + 1)->func` overlap
+// active child frames (such as `coroutine.yield` or `coroutine.resume`).
+StkId stack_frame_top(const lua_State* L, const lua_State* target, const CallInfo* frame) {
+    StkId limit = frame->top;
+    if (target != L) {
+        if (target->top < limit)
+            limit = target->top;
+        if (frame < target->ci && (frame + 1)->func < limit)
+            limit = (frame + 1)->func;
+    }
+    return limit;
 }
 
 void reserve_debug_stack_output(lua_State* L) {
@@ -397,39 +432,49 @@ void reserve_debug_stack_output(lua_State* L) {
     L->top = L->stack + protected_offset;
 }
 
+lua_State* resolve_stack_target(lua_State* L, int& arg_offset) {
+    if (lua_isthread(L, 1)) {
+        arg_offset = 1;
+        return lua_tothread(L, 1);
+    }
+    arg_offset = 0;
+    return L;
+}
+
 int rove_vm_getstack(lua_State* L) {
-    CallInfo* frame = checked_stack_frame(L, 1);
-    const int level = effective_level(L, checked_index(L, 1, 1));
-    const ptrdiff_t register_count = frame->top - frame->base;
+    int arg_offset = 0;
+    lua_State* target = resolve_stack_target(L, arg_offset);
+
+    int distance = 0;
+    CallInfo* frame = checked_stack_frame(L, target, arg_offset + 1, &distance);
+    const StkId frame_top = stack_frame_top(L, target, frame);
+    const ptrdiff_t register_count = frame_top - frame->base;
     if (register_count < 0 || register_count > INT32_MAX) {
         luaL_error(L, "stack frame is unavailable");
         return 0;
     }
 
-    if (!lua_isnoneornil(L, 2)) {
-        const int index = checked_index(L, 2, 1);
+    if (!lua_isnoneornil(L, arg_offset + 2)) {
+        const int index = checked_index(L, arg_offset + 2, 1);
         if (index > register_count) {
             luaL_error(L, "stack index out of range");
             return 0;
         }
         reserve_debug_stack_output(L);
-        frame = L->ci - level;
-        luaC_threadbarrier(L);
+        frame = target->ci - distance;
         luaA_pushvalue(L, frame->base + (index - 1));
         return 1;
     }
 
     reserve_debug_stack_output(L);
-    frame = L->ci - level;
     lua_createtable(L, static_cast<int>(register_count), 0);
     // Table creation can run GC and move the CallInfo array, so resolve the
     // source frame again before iterating its registers.
-    frame = L->ci - level;
+    frame = target->ci - distance;
     const int result = lua_absindex(L, -1);
     // Access frame->base afresh: table allocation or GC may relocate the VM
     // value stack and update the CallInfo pointers.
     for (int index = 1; index <= register_count; ++index) {
-        luaC_threadbarrier(L);
         luaA_pushvalue(L, frame->base + (index - 1));
         lua_rawseti(L, result, index);
     }
@@ -437,18 +482,44 @@ int rove_vm_getstack(lua_State* L) {
 }
 
 int rove_vm_setstack(lua_State* L) {
-    CallInfo* frame = checked_stack_frame(L, 1);
-    const int index = checked_index(L, 2, 1);
-    const ptrdiff_t register_count = frame->top - frame->base;
-    if (register_count < 0 || index > register_count) {
+    int arg_offset = 0;
+    lua_State* target = resolve_stack_target(L, arg_offset);
+
+    CallInfo* frame = checked_stack_frame(L, target, arg_offset + 1);
+    const int index = checked_index(L, arg_offset + 2, 1);
+    luaL_checkany(L, arg_offset + 3);
+    const StkId frame_top = stack_frame_top(L, target, frame);
+    const ptrdiff_t register_count = frame_top - frame->base;
+    if (register_count < 0 || register_count > INT32_MAX) {
+        luaL_error(L, "stack frame is unavailable");
+        return 0;
+    }
+    if (index > register_count) {
+        luaL_error(L, "stack index out of range");
+        return 0;
+    }
+
+    StkId slot = frame->base + (index - 1);
+    for (const CallInfo* child = frame + 1; child <= target->ci; ++child) {
+        if (slot == child->func) {
+            luaL_error(L, "cannot overwrite active call frame function");
+            return 0;
+        }
+    }
+    // For deeper frames on the current thread (level >= 2), refuse writes into
+    // active child frames or above the active L->top (where GC clearstack wipes
+    // values before returning to `frame`). Level 1 keeps full `frame->top`
+    // access for temporary registers above `debug.setstack`'s call slot.
+    if (target == L && frame < L->ci - 1 &&
+        (slot >= (frame + 1)->func || slot >= L->top)) {
         luaL_error(L, "stack index out of range");
         return 0;
     }
 
     // Write the actual active register so ordinary VM reads observe the new
     // value; lua_setlocal only addresses slots with debug local metadata.
-    luaC_threadbarrier(L);
-    setobj2s(L, frame->base + (index - 1), luaA_toobject(L, 3));
+    luaC_threadbarrier(target);
+    setobj2s(target, slot, luaA_toobject(L, arg_offset + 3));
     return 0;
 }
 
