@@ -462,8 +462,10 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     "#,
         )
         .eval()?;
+    super::closures::mark_executor_closure(lua, &wrapper)?;
     let fire_prompt = wrapper.call::<mlua::Function>((begin, finish))?;
-    super::closures::mark_executor_closure(lua, &fire_prompt)?;
+    let fire_prompt =
+        super::closures::wrap_executor_builtin(lua, fire_prompt, "fireproximityprompt")?;
     lua.globals().set("fireproximityprompt", fire_prompt)?;
     let weak = Rc::downgrade(ctx);
     let fire_click = lua.create_function(
@@ -584,6 +586,9 @@ mod tests {
             assert(isexecutorclosure(fireclickdetector) == true)
             assert(isexecutorclosure(firetouchinterest) == true)
             assert(isexecutorclosure(firetouchtransmitter) == true)
+            assert(iscclosure(fireproximityprompt) == true)
+            assert(not islclosure(fireproximityprompt))
+            assert(not pcall(debug.getupvalues, fireproximityprompt))
             assert(iscclosure(fireclickdetector) == true)
             assert(iscclosure(firetouchinterest) == true)
             assert(iscclosure(firetouchtransmitter) == true)

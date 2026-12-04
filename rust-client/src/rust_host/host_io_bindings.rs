@@ -974,6 +974,43 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         .into_function()?;
     super::closures::mark_executor_closure(lua, &wrappers)?;
     wrappers.call::<()>(marker)?;
+    let wrap_global = |global_name: &str, cname: &str| -> mlua::Result<Function> {
+        let func: Function = globals.get(global_name)?;
+        super::closures::wrap_executor_builtin(lua, func, cname)
+    };
+    let console_input = wrap_global("rconsoleinput", "rconsoleinput")?;
+    globals.set("rconsoleinput", console_input.clone())?;
+    globals.set("consoleinput", console_input)?;
+
+    let req = wrap_global("request", "request")?;
+    globals.set("request", req.clone())?;
+    globals.set("http_request", req.clone())?;
+    let http_table: Table = globals.get("http")?;
+    http_table.set("request", req)?;
+
+    let decompile_fn = wrap_global("decompile", "decompile")?;
+    globals.set("decompile", decompile_fn)?;
+
+    let ws_table: Table = globals.get("WebSocket")?;
+    let ws_connect: Function = ws_table.get("connect")?;
+    let ws_connect = super::closures::wrap_executor_builtin(lua, ws_connect, "connect")?;
+    ws_table.set("connect", ws_connect.clone())?;
+    ws_table.set("Connect", ws_connect)?;
+
+    let http_get = wrap_global("HttpGet", "HttpGet")?;
+    globals.set("HttpGet", http_get.clone())?;
+    globals.set("httpget", http_get.clone())?;
+    http_table.set("HttpGet", http_get)?;
+    let game_http_get = wrap_global("__game_http_get", "HttpGet")?;
+    globals.set("__game_http_get", game_http_get)?;
+
+    let http_post = wrap_global("HttpPost", "HttpPost")?;
+    globals.set("HttpPost", http_post.clone())?;
+    globals.set("httppost", http_post.clone())?;
+    http_table.set("HttpPost", http_post)?;
+    let game_http_post = wrap_global("__game_http_post", "HttpPost")?;
+    globals.set("__game_http_post", game_http_post)?;
+
     world::register_keyed_getter(ctx, "HttpGet", http_get_getter);
     world::register_keyed_getter(ctx, "HttpGetAsync", http_get_getter);
     world::register_keyed_getter(ctx, "HttpPost", http_post_getter);

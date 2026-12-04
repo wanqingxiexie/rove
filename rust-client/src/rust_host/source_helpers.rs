@@ -3320,12 +3320,11 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     metatable.set("__newindex", globals.clone())?;
     let next: Function = globals.get("next")?;
     let iter_globals = globals.clone();
-    metatable.set(
-        "__iter",
-        lua.create_function(move |_, _table: Table| {
-            Ok((next.clone(), iter_globals.clone(), Value::Nil))
-        })?,
-    )?;
+    let env_iter = lua.create_function(move |_, _table: Table| {
+        Ok((next.clone(), iter_globals.clone(), Value::Nil))
+    })?;
+    super::closures::mark_executor_closure(lua, &env_iter)?;
+    metatable.set("__iter", env_iter)?;
     env.set_metatable(Some(metatable))?;
     globals.set("_G", env.clone())?;
     let set_executor_global = |name: &str, function: Function| -> mlua::Result<()> {
@@ -3335,10 +3334,7 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
 
     set_executor_global("getgenv", lua.create_function(move |_, ()| Ok(env.clone()))?)?;
     let renv = globals.clone();
-    globals.set(
-        "getrenv",
-        lua.create_function(move |_, ()| Ok(renv.clone()))?,
-    )?;
+    set_executor_global("getrenv", lua.create_function(move |_, ()| Ok(renv.clone()))?)?;
     globals.set("shared", shared)?;
 
     set_executor_global(
@@ -4002,6 +3998,7 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
         .load(SYNSAVEINSTANCE_LOADER)
         .set_name("=saveinstance")
         .into_function()?;
+    super::closures::mark_executor_closure(lua, &synsave_factory)?;
     let source_text = lua.create_function(|lua, ()| lua.create_string(SYNSAVEINSTANCE_SOURCE))?;
     let helper_texts = lua.create_function(|lua, ()| {
         let helpers = lua.create_table()?;
@@ -4045,7 +4042,12 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
         }
         Ok(())
     })?;
+    super::closures::mark_executor_closure(lua, &source_text)?;
+    super::closures::mark_executor_closure(lua, &helper_texts)?;
+    super::closures::mark_executor_closure(lua, &cache_read)?;
+    super::closures::mark_executor_closure(lua, &cache_write)?;
     let synsave: Function = synsave_factory.call((source_text, helper_texts, cache_read, cache_write))?;
+    let synsave = super::closures::wrap_executor_builtin(lua, synsave, "synsaveinstance")?;
     let routed_factory: Function = lua
         .load(
             r#"
@@ -4144,9 +4146,9 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
         )
         .set_name("=saveinstance")
         .into_function()?;
+    super::closures::mark_executor_closure(lua, &routed_factory)?;
     let routed: Function = routed_factory.call((save_fn.clone(), synsave.clone()))?;
-    super::closures::mark_executor_closure(lua, &routed)?;
-    super::closures::mark_executor_closure(lua, &synsave)?;
+    let routed = super::closures::wrap_executor_builtin(lua, routed, "saveinstance")?;
     globals.set("saveinstance", routed.clone())?;
     globals.set("saveplace", routed)?;
     globals.set("synsaveinstance", synsave)?;

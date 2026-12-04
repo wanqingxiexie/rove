@@ -407,3 +407,67 @@ fn enum_types_have_no_name_member() {
         assert(not ok and msg == 'Name is not a valid member of "Enum.KeyCode"', tostring(msg))
     "#);
 }
+
+#[test]
+fn debug_getupvalues_and_setupvalue_accept_live_stack_levels_and_reject_c_frames() {
+    let (lua, _ctx, sched) = setup();
+    run(&lua, &sched, r#"
+        local function make(outer_secret, outer_count)
+            local function target()
+                local function run_inner(inner_tag)
+                    if false then inner_tag = "" end
+                    local function nested()
+                        local before = debug.getupvalues(3)
+                        assert(before[1] == "initial" and before[2] == 10, "level 3 getupvalues mismatch")
+                        assert(getupvalues(3)[1] == "initial")
+                        assert(debug.setupvalue(3, 1, "updated") == true)
+                        assert(setupvalue(3, 2, 42) == true)
+                        -- Level 1 is nested itself, which captures inner_tag from run_inner.
+                        assert(debug.getupvalues(1)[1] == "inner")
+                        assert(debug.setupvalue(1, 1, "changed") == true)
+                        assert(inner_tag == "changed")
+                    end
+                    nested()
+                    assert(inner_tag == "changed")
+                end
+                run_inner("inner")
+                return outer_secret, outer_count
+            end
+            return target()
+        end
+        local got_secret, got_count = make("initial", 10)
+        assert(got_secret == "updated" and got_count == 42)
+
+        -- C frames (level 0 is debug.*, level 1 inside pcall is pcall) and C closures must be rejected.
+        assert(not pcall(debug.getupvalues, 0))
+        assert(not pcall(debug.setupvalue, 0, 1, 1))
+        assert(not pcall(debug.getupvalues, 1))
+        assert(not pcall(debug.setupvalue, 1, 1, 1))
+        assert(not pcall(debug.getupvalues, print))
+        assert(not pcall(debug.setupvalue, print, 1, 1))
+
+        -- Out-of-range, negative, fractional, and non-integer levels and invalid upvalue slots error cleanly.
+        assert(not pcall(function() return debug.getupvalues(-1) end))
+        assert(not pcall(function() return debug.getupvalues(9999) end))
+        assert(not pcall(function() return debug.getupvalues(1.5) end))
+        assert(not pcall(function() return debug.getupvalues("bad") end))
+        assert(not pcall(function() return debug.setupvalue(-1, 1, 1) end))
+        assert(not pcall(function() return debug.setupvalue(9999, 1, 1) end))
+        assert(not pcall(function() return debug.setupvalue(1.5, 1, 1) end))
+        assert(not pcall(function() return debug.setupvalue("bad", 1, 1) end))
+        local function make_one(captured)
+            local function with_one()
+                -- Inside pcall(fn): level 1 = fn, level 2 = pcall (C), level 3 = with_one.
+                local ok_get, upvals = pcall(function() return debug.getupvalues(3) end)
+                assert(ok_get and upvals[1] == 5)
+                local ok_zero, err_zero = pcall(function() return debug.setupvalue(3, 0, 1) end)
+                assert(not ok_zero and tostring(err_zero):find("start at 1", 1, true))
+                local ok_oob, err_oob = pcall(function() return debug.setupvalue(3, 99, 1) end)
+                assert(not ok_oob and tostring(err_oob):find("out of range", 1, true))
+                return captured
+            end
+            return with_one()
+        end
+        assert(make_one(5) == 5)
+    "#);
+}
