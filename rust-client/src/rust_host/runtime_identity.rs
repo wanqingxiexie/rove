@@ -20,6 +20,10 @@ pub(super) fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     super::closures::mark_executor_closure(lua, &gethui)?;
     globals.set("get_hidden_gui", gethui.clone())?;
     globals.set("gethui", gethui)?;
+    let gethwid = lua.create_function(|_, ()| Ok(crate::executor_identity::fingerprint()))?;
+    super::closures::mark_executor_closure(lua, &gethwid)?;
+    super::closures::set_cname(lua, &gethwid, "gethwid")?;
+    globals.set("gethwid", gethwid)?;
     Ok(())
 }
 
@@ -74,5 +78,27 @@ mod tests {
             .load("return gethui():FindFirstChild('CompatibilityPanel') == nil")
             .eval::<bool>()
             .unwrap());
+    }
+
+    #[test]
+    fn gethwid_returns_stable_fingerprint_and_is_isolated_executor_closure() {
+        let (lua, _world) = setup();
+        let (hwid_a, hwid_b): (String, String) = lua
+            .load(
+                r#"
+                assert(iscclosure(gethwid) == true)
+                assert(isexecutorclosure(gethwid) == true)
+                assert(getrenv().gethwid == nil)
+                assert(debug.info(gethwid, "n") == "gethwid")
+                local a = gethwid()
+                local b = gethwid()
+                assert(type(a) == "string" and #a > 0)
+                return a, b
+            "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(hwid_a, hwid_b);
+        assert_eq!(hwid_a, crate::executor_identity::fingerprint());
     }
 }

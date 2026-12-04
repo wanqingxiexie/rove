@@ -120,6 +120,10 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     pathfinding::install(lua, ctx)?;
     service_requests::install(lua, ctx)?;
     source_helpers::install(lua, ctx)?;
+    if let Ok(mlua::Value::Function(f)) = lua.globals().raw_get::<mlua::Value>("GetObjects") {
+        closures::set_cname(lua, &f, "GetObjects")?;
+        lua.globals().set("getobjects", f)?;
+    }
     signal_lib::install(lua)?;
     decompile_binding::install(lua, ctx)?;
     host_io_bindings::install(lua, ctx)?;
@@ -300,4 +304,34 @@ fn install_legacy_globals(lua: &mlua::Lua) -> mlua::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod host_tests_unc_aliases {
+    use serde_json::json;
+    use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn getobjects_alias_preserves_rawequal_and_executor_isolation() {
+        let world = Rc::new(RefCell::new(
+            super::world::World::from_snapshot(
+                &json!({"version":1,"sequence":0,"nodes":[{"id":"game","class_name":"DataModel","name":"Game","properties":{}}]}),
+                None,
+            )
+            .unwrap(),
+        ));
+        let lua = mlua::Lua::new();
+        super::install_bindings(&lua, &world).unwrap();
+        lua.load(
+            r#"
+            assert(rawequal(getobjects, GetObjects))
+            assert(iscclosure(getobjects) == true)
+            assert(isexecutorclosure(getobjects) == true)
+            assert(getrenv().getobjects == nil)
+            assert(debug.info(GetObjects, "n") == "GetObjects")
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
 }

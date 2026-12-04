@@ -144,6 +144,19 @@ struct FrameAdmission {
     /// of them at 120 FPS), so frames may come up to `cap_tolerance` early and the
     /// difference is paid back, keeping the average at the cap.
     credit: f64,
+    frame_in_progress: bool,
+}
+
+impl FrameAdmission {
+    fn finish_pending_frame(&mut self, lua: &Lua, scheduler: &scheduler::SchedulerRef) {
+        self.callbacks.retain(|(thread, yields)| {
+            scheduler::frame_callback_unfinished(scheduler, thread, *yields)
+        });
+        if self.frame_in_progress && self.callbacks.is_empty() {
+            self.frame_in_progress = false;
+            super::drawing::end_frame(lua);
+        }
+    }
 }
 
 /// How early a capped frame may run: 15% of the interval, at most 2.5 ms.
@@ -162,9 +175,7 @@ pub(crate) fn step(
     let mut admission = lua.remove_app_data::<FrameAdmission>().unwrap_or_default();
     admission.elapsed += elapsed;
     admission.credit += elapsed;
-    admission.callbacks.retain(|(thread, yields)| {
-        scheduler::frame_callback_unfinished(scheduler, thread, *yields)
-    });
+    admission.finish_pending_frame(lua, scheduler);
     if !admission.callbacks.is_empty()
         || enforced_interval(lua).is_some_and(|min_dt| admission.credit < min_dt - cap_tolerance(min_dt))
     {
@@ -172,6 +183,7 @@ pub(crate) fn step(
         // frame (or wait for the configured FPS interval) before producing
         // another batch; ordinary jobs still advance.
         let report = scheduler::step(lua, scheduler, Instant::now(), budget);
+        admission.finish_pending_frame(lua, scheduler);
         lua.set_app_data(admission);
         return Ok(report);
     }
@@ -239,7 +251,11 @@ pub(crate) fn step(
     observe(lua, "derived_properties", stage);
     let stage = Instant::now();
     fire(&["PostSimulation", "Heartbeat", "PreRender", "RenderStepped"])?;
-    super::render_steps::replay(lua, elapsed)?;
+    callbacks
+        .borrow_mut()
+        .extend(scheduler::frame_callback_batch(scheduler, || {
+            super::render_steps::replay(lua, elapsed)
+        })?);
     observe(lua, "post_signals", stage);
     let stage = Instant::now();
     let mut result = scheduler::step(
@@ -261,7 +277,20 @@ pub(crate) fn step(
         heartbeat: frame_started.elapsed().as_secs_f64(),
         physics: physics_time,
     });
-    lua.set_app_data(FrameAdmission { callbacks: callbacks.into_inner(), elapsed: 0.0, credit });
+    let mut pending_callbacks = callbacks.into_inner();
+    pending_callbacks.retain(|(thread, yields)| {
+        scheduler::frame_callback_unfinished(scheduler, thread, *yields)
+    });
+    let frame_in_progress = !pending_callbacks.is_empty();
+    lua.set_app_data(FrameAdmission {
+        callbacks: pending_callbacks,
+        elapsed: 0.0,
+        credit,
+        frame_in_progress,
+    });
+    if !frame_in_progress {
+        super::drawing::end_frame(lua);
+    }
     Ok(result)
 }
 

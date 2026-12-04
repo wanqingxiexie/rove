@@ -12,6 +12,7 @@ use serde_json::{json, Map, Value as Json};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 const MAX_OBJECTS: usize = 512;
+const MAX_IMMEDIATE: usize = 2048;
 const MAX_STRING: usize = 128 * 1024;
 const MAX_IMAGE_BYTES: usize = 256 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
@@ -26,6 +27,29 @@ struct Scene {
     world: WorldRef,
     next_id: u64,
     objects: BTreeMap<u64, Object>,
+    objects_bytes: usize,
+    immediate_pending: Vec<Object>,
+    immediate_pending_bytes: usize,
+    immediate_published: Vec<Object>,
+    immediate_published_bytes: usize,
+}
+
+impl Scene {
+    fn active_immediate(&self) -> &[Object] {
+        if !self.immediate_pending.is_empty() {
+            &self.immediate_pending
+        } else {
+            &self.immediate_published
+        }
+    }
+
+    fn active_immediate_metrics(&self) -> (usize, usize) {
+        if !self.immediate_pending.is_empty() {
+            (self.immediate_pending.len(), self.immediate_pending_bytes)
+        } else {
+            (self.immediate_published.len(), self.immediate_published_bytes)
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -226,6 +250,37 @@ fn check_property(_lua: &Lua, key: &str, current: &Json, value: &Value) -> Resul
     }
 }
 
+fn serialized_entry_len(id: u64, kind: &str, properties: &Map<String, Json>) -> Result<usize> {
+    struct ByteCounter(usize);
+    impl std::io::Write for ByteCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    #[derive(serde::Serialize)]
+    struct EntryRef<'a> {
+        id: u64,
+        kind: &'a str,
+        properties: &'a Map<String, Json>,
+    }
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, &EntryRef { id, kind, properties })
+        .map_err(|e| error(e.to_string()))?;
+    Ok(counter.0)
+}
+
+fn serialized_array_len(count: usize, entry_bytes_sum: usize) -> usize {
+    if count == 0 {
+        2
+    } else {
+        2usize.saturating_add(entry_bytes_sum).saturating_add(count - 1)
+    }
+}
+
 fn sync_world(scene: &Scene) {
     let objects = scene_json(scene);
     if objects.to_string().len() > MAX_SCENE_BYTES {
@@ -238,12 +293,27 @@ fn sync_world(scene: &Scene) {
         .insert(SCENE_KEY.into(), objects);
 }
 
-fn scene_json(scene: &Scene) -> Json {
-    let objects = scene
+fn immediate_base_id(scene: &Scene) -> u64 {
+    scene
         .objects
-        .iter()
-        .map(|(id, object)| json!({"id":id,"kind":object.kind,"properties":object.properties}))
-        .collect::<Vec<_>>();
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or(0)
+        .max(scene.next_id)
+}
+
+fn scene_json(scene: &Scene) -> Json {
+    let immediate = scene.active_immediate();
+    let mut objects = Vec::with_capacity(scene.objects.len() + immediate.len());
+    for (id, object) in &scene.objects {
+        objects.push(json!({"id":id,"kind":object.kind,"properties":object.properties}));
+    }
+    let base = immediate_base_id(scene);
+    for (index, object) in immediate.iter().enumerate() {
+        let id = base.saturating_add(index as u64 + 1);
+        objects.push(json!({"id":id,"kind":object.kind,"properties":object.properties}));
+    }
     json!(objects)
 }
 
@@ -255,13 +325,25 @@ pub(crate) fn scene(ctx: &WorldRef) -> Json {
         .unwrap_or_else(|| json!([]))
 }
 
-/// Republish this VM's persistent drawing scene before frame projection.
-/// Session effects are drained after each command, so render calls invoke this
-/// after scripts have run and before `gui::render` reads the local scene.
+/// Republish this VM's persistent drawing scene and latest immediate frame before
+/// projection. Non-destructive so consecutive `render` calls see the same frame;
+/// `end_frame` rotates `immediate_pending` -> `immediate_published` once per frame.
 pub fn publish(lua: &Lua) -> Result<()> {
-    let scene = scene_ref_from_lua(lua)?;
-    sync_world(&scene.borrow());
+    let scene_ref = scene_ref_from_lua(lua)?;
+    let scene = scene_ref.borrow();
+    sync_world(&scene);
     Ok(())
+}
+
+/// Rotate the current frame's immediate draws into `immediate_published`,
+/// dropping the previous frame's draws and resetting `immediate_pending` to empty.
+pub(super) fn end_frame(lua: &Lua) {
+    let Some(scene_ref) = lua.app_data_ref::<SceneRef>().map(|s| s.clone()) else {
+        return;
+    };
+    let mut scene = scene_ref.borrow_mut();
+    scene.immediate_published = std::mem::take(&mut scene.immediate_pending);
+    scene.immediate_published_bytes = std::mem::take(&mut scene.immediate_pending_bytes);
 }
 
 /// Remove the temporary effect after the frame JSON has copied its drawing
@@ -421,7 +503,7 @@ fn get_property(handle: &DrawingHandle, key: &str) -> Result<Option<Json>> {
 
 fn set_property(lua: &Lua, handle: &DrawingHandle, key: &str, value: &Value) -> Result<()> {
     let mut scene = handle.scene.borrow_mut();
-    let (old_value, old_size, old_explicit_size) = {
+    let (old_entry_bytes, old_value, old_size, old_explicit_size, new_entry_bytes) = {
         let object = scene
             .objects
             .get_mut(&handle.id)
@@ -446,6 +528,7 @@ fn set_property(lua: &Lua, handle: &DrawingHandle, key: &str, value: &Value) -> 
         } else {
             None
         };
+        let old_entry_bytes = serialized_entry_len(handle.id, &object.kind, &object.properties)?;
         let old_value = current.clone();
         let old_size = object.properties.get("Size").cloned();
         let old_explicit_size = object.explicit_size;
@@ -461,9 +544,25 @@ fn set_property(lua: &Lua, handle: &DrawingHandle, key: &str, value: &Value) -> 
                 }
             }
         }
-        (old_value, old_size, old_explicit_size)
+        let new_entry_bytes = serialized_entry_len(handle.id, &object.kind, &object.properties)?;
+        (
+            old_entry_bytes,
+            old_value,
+            old_size,
+            old_explicit_size,
+            new_entry_bytes,
+        )
     };
-    if scene_json(&scene).to_string().len() > MAX_SCENE_BYTES {
+    let new_objects_bytes = scene
+        .objects_bytes
+        .saturating_sub(old_entry_bytes)
+        .saturating_add(new_entry_bytes);
+    let (imm_count, imm_bytes) = scene.active_immediate_metrics();
+    if serialized_array_len(
+        scene.objects.len() + imm_count,
+        new_objects_bytes.saturating_add(imm_bytes),
+    ) > MAX_SCENE_BYTES
+    {
         let object = scene
             .objects
             .get_mut(&handle.id)
@@ -475,13 +574,18 @@ fn set_property(lua: &Lua, handle: &DrawingHandle, key: &str, value: &Value) -> 
         object.explicit_size = old_explicit_size;
         return Err(error("Drawing scene exceeds 1 MiB"));
     }
+    scene.objects_bytes = new_objects_bytes;
     sync_world(&scene);
     Ok(())
 }
 
 fn remove(handle: &DrawingHandle) {
     let mut scene = handle.scene.borrow_mut();
-    if scene.objects.remove(&handle.id).is_some() {
+    if let Some(removed) = scene.objects.remove(&handle.id) {
+        if let Ok(entry_bytes) = serialized_entry_len(handle.id, &removed.kind, &removed.properties)
+        {
+            scene.objects_bytes = scene.objects_bytes.saturating_sub(entry_bytes);
+        }
         sync_world(&scene);
     }
 }
@@ -528,8 +632,18 @@ fn new_object(lua: &Lua, scene_ref: &SceneRef, kind: &str) -> Result<AnyUserData
             return Err(error("drawing object limit exceeded"));
         }
         let properties = defaults(kind).ok_or_else(|| error("unknown Drawing type"))?;
-        scene.next_id = scene.next_id.saturating_add(1);
-        let id = scene.next_id;
+        let id = scene.next_id.saturating_add(1);
+        let entry_bytes = serialized_entry_len(id, kind, &properties)?;
+        let new_objects_bytes = scene.objects_bytes.saturating_add(entry_bytes);
+        let (imm_count, imm_bytes) = scene.active_immediate_metrics();
+        if serialized_array_len(
+            scene.objects.len() + 1 + imm_count,
+            new_objects_bytes.saturating_add(imm_bytes),
+        ) > MAX_SCENE_BYTES
+        {
+            return Err(error("Drawing scene exceeds 1 MiB"));
+        }
+        scene.next_id = id;
         scene.objects.insert(
             id,
             Object {
@@ -538,6 +652,7 @@ fn new_object(lua: &Lua, scene_ref: &SceneRef, kind: &str) -> Result<AnyUserData
                 explicit_size: false,
             },
         );
+        scene.objects_bytes = new_objects_bytes;
         sync_world(&scene);
         id
     };
@@ -636,11 +751,15 @@ fn svg_for_object(lua: &Lua, scene: &Scene, id: u64, object: &Object) -> Result<
         "Square" => {
             let (x, y) = point(p, "Position")?;
             let (w, h) = point(p, "Size")?;
-            format!(
-                "<rect x=\"{x}\" y=\"{y}\" width=\"{}\" height=\"{}\"{style}/>",
-                w.max(0.),
-                h.max(0.)
-            )
+            let w = w.max(0.);
+            let h = h.max(0.);
+            let rounding = number(p, "Rounding", 0.).min(w / 2.).min(h / 2.);
+            let round_attr = if rounding > 0. {
+                format!(" rx=\"{rounding}\" ry=\"{rounding}\"")
+            } else {
+                String::new()
+            };
+            format!("<rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\"{round_attr}{style}/>")
         }
         "Line" => {
             let (x1, y1) = point(p, "From")?;
@@ -915,9 +1034,18 @@ fn svg(scene: &Scene, lua: &Lua, width: Option<f64>, height: Option<f64>) -> Res
     {
         return Err(error("invalid SVG surface size"));
     }
+    let base = immediate_base_id(scene);
     let mut visible = scene
         .objects
         .iter()
+        .map(|(id, object)| (*id, object))
+        .chain(
+            scene
+                .active_immediate()
+                .iter()
+                .enumerate()
+                .map(|(index, object)| (base.saturating_add(index as u64 + 1), object)),
+        )
         .filter(|(_, object)| {
             object
                 .properties
@@ -943,7 +1071,7 @@ fn svg(scene: &Scene, lua: &Lua, width: Option<f64>, height: Option<f64>) -> Res
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\">"
     );
     for (id, object) in visible {
-        result.push_str(&svg_for_object(lua, scene, *id, object)?);
+        result.push_str(&svg_for_object(lua, scene, id, object)?);
         if result.len() > MAX_SVG {
             return Err(error("SVG scene exceeds 1 MiB"));
         }
@@ -955,11 +1083,303 @@ fn svg(scene: &Scene, lua: &Lua, width: Option<f64>, height: Option<f64>) -> Res
     Ok(result)
 }
 
+fn set_checked_property(
+    lua: &Lua,
+    properties: &mut Map<String, Json>,
+    key: &str,
+    value: &Value,
+) -> Result<()> {
+    let current = properties
+        .get(key)
+        .ok_or_else(|| error(format!("unknown Drawing property: {key}")))?;
+    let checked = check_property(lua, key, current, value)?;
+    properties.insert(key.into(), checked);
+    Ok(())
+}
+
+fn set_optional_property(
+    lua: &Lua,
+    properties: &mut Map<String, Json>,
+    key: &str,
+    value: &Value,
+) -> Result<()> {
+    if matches!(value, Value::Nil) {
+        return Ok(());
+    }
+    set_checked_property(lua, properties, key, value)
+}
+
+fn set_fill_or_thickness(
+    lua: &Lua,
+    properties: &mut Map<String, Json>,
+    thickness: &Value,
+) -> Result<()> {
+    if matches!(thickness, Value::Nil) {
+        properties.insert("Thickness".into(), json!(0));
+        properties.insert("Filled".into(), json!(true));
+        return Ok(());
+    }
+    let checked = check_property(lua, "Thickness", &json!(1), thickness)?;
+    let filled = checked.as_f64().is_some_and(|value| value == 0.);
+    properties.insert("Thickness".into(), checked);
+    properties.insert("Filled".into(), json!(filled));
+    Ok(())
+}
+
+fn immediate_defaults(kind: &str) -> Result<Map<String, Json>> {
+    let mut properties = defaults(kind).ok_or_else(|| error("unknown Drawing type"))?;
+    properties.insert("Visible".into(), json!(true));
+    Ok(properties)
+}
+
+fn push_immediate(scene_ref: &SceneRef, kind: &str, properties: Map<String, Json>) -> Result<()> {
+    let mut scene = scene_ref.borrow_mut();
+    if scene.immediate_pending.len() >= MAX_IMMEDIATE {
+        return Err(error("immediate drawing limit exceeded"));
+    }
+    // Account conservatively with worst-case 20-digit ID width (`u64::MAX`) so
+    // later `Drawing.new` calls that advance `scene.next_id` can never push
+    // `scene_json` past `MAX_SCENE_BYTES` after admission.
+    let entry_bytes = serialized_entry_len(u64::MAX, kind, &properties)?;
+    let new_immediate_bytes = scene.immediate_pending_bytes.saturating_add(entry_bytes);
+    let total_count = scene.objects.len() + scene.immediate_pending.len() + 1;
+    let total_bytes =
+        serialized_array_len(total_count, scene.objects_bytes.saturating_add(new_immediate_bytes));
+    if total_bytes > MAX_SCENE_BYTES {
+        return Err(error("Drawing scene exceeds 1 MiB"));
+    }
+    scene.immediate_pending.push(Object {
+        kind: kind.into(),
+        properties,
+        explicit_size: false,
+    });
+    scene.immediate_pending_bytes = new_immediate_bytes;
+    Ok(())
+}
+
+fn install_immediate_fn<A, F>(
+    lua: &Lua,
+    table: &mlua::Table,
+    name: &str,
+    scene: &SceneRef,
+    handler: F,
+) -> Result<()>
+where
+    A: mlua::FromLuaMulti,
+    F: Fn(&Lua, &SceneRef, A) -> Result<()> + 'static,
+{
+    let scene = scene.clone();
+    let func = lua.create_function(move |lua, args: A| handler(lua, &scene, args))?;
+    super::closures::mark_executor_closure(lua, &func)?;
+    super::closures::set_cname(lua, &func, name)?;
+    table.set(name, func)
+}
+
+fn install_immediate(lua: &Lua, globals: &mlua::Table, scene: &SceneRef) -> Result<()> {
+    let immediate = lua.create_table()?;
+    install_immediate_fn(
+        lua,
+        &immediate,
+        "Line",
+        scene,
+        |lua, scene, (p1, p2, color, opacity, thickness): (Value, Value, Value, Value, Value)| {
+            let mut properties = immediate_defaults("Line")?;
+            set_checked_property(lua, &mut properties, "From", &p1)?;
+            set_checked_property(lua, &mut properties, "To", &p2)?;
+            set_checked_property(lua, &mut properties, "Color", &color)?;
+            set_optional_property(lua, &mut properties, "Transparency", &opacity)?;
+            set_optional_property(lua, &mut properties, "Thickness", &thickness)?;
+            push_immediate(scene, "Line", properties)
+        },
+    )?;
+    install_immediate_fn(
+        lua,
+        &immediate,
+        "Circle",
+        scene,
+        |lua,
+         scene,
+         (center, radius, color, opacity, num_sides, thickness): (
+            Value,
+            Value,
+            Value,
+            Value,
+            Value,
+            Value,
+        )| {
+            let mut properties = immediate_defaults("Circle")?;
+            set_checked_property(lua, &mut properties, "Position", &center)?;
+            set_checked_property(lua, &mut properties, "Radius", &radius)?;
+            set_checked_property(lua, &mut properties, "Color", &color)?;
+            set_optional_property(lua, &mut properties, "Transparency", &opacity)?;
+            set_optional_property(lua, &mut properties, "NumSides", &num_sides)?;
+            set_fill_or_thickness(lua, &mut properties, &thickness)?;
+            push_immediate(scene, "Circle", properties)
+        },
+    )?;
+    install_immediate_fn(
+        lua,
+        &immediate,
+        "Rectangle",
+        scene,
+        |lua,
+         scene,
+         (position, size, color, opacity, rounding, thickness): (
+            Value,
+            Value,
+            Value,
+            Value,
+            Value,
+            Value,
+        )| {
+            let mut properties = immediate_defaults("Square")?;
+            set_checked_property(lua, &mut properties, "Position", &position)?;
+            set_checked_property(lua, &mut properties, "Size", &size)?;
+            set_checked_property(lua, &mut properties, "Color", &color)?;
+            set_optional_property(lua, &mut properties, "Transparency", &opacity)?;
+            if !matches!(&rounding, Value::Nil) {
+                let checked = check_property(lua, "Rounding", &json!(0), &rounding)?;
+                properties.insert("Rounding".into(), checked);
+            }
+            set_fill_or_thickness(lua, &mut properties, &thickness)?;
+            push_immediate(scene, "Square", properties)
+        },
+    )?;
+    install_immediate_fn(
+        lua,
+        &immediate,
+        "Triangle",
+        scene,
+        |lua,
+         scene,
+         (p1, p2, p3, color, opacity, thickness): (
+            Value,
+            Value,
+            Value,
+            Value,
+            Value,
+            Value,
+        )| {
+            let mut properties = immediate_defaults("Triangle")?;
+            set_checked_property(lua, &mut properties, "PointA", &p1)?;
+            set_checked_property(lua, &mut properties, "PointB", &p2)?;
+            set_checked_property(lua, &mut properties, "PointC", &p3)?;
+            set_checked_property(lua, &mut properties, "Color", &color)?;
+            set_optional_property(lua, &mut properties, "Transparency", &opacity)?;
+            set_fill_or_thickness(lua, &mut properties, &thickness)?;
+            push_immediate(scene, "Triangle", properties)
+        },
+    )?;
+    install_immediate_fn(
+        lua,
+        &immediate,
+        "Quad",
+        scene,
+        |lua,
+         scene,
+         (p1, p2, p3, p4, color, opacity, thickness): (
+            Value,
+            Value,
+            Value,
+            Value,
+            Value,
+            Value,
+            Value,
+        )| {
+            let mut properties = immediate_defaults("Quad")?;
+            set_checked_property(lua, &mut properties, "PointA", &p1)?;
+            set_checked_property(lua, &mut properties, "PointB", &p2)?;
+            set_checked_property(lua, &mut properties, "PointC", &p3)?;
+            set_checked_property(lua, &mut properties, "PointD", &p4)?;
+            set_checked_property(lua, &mut properties, "Color", &color)?;
+            set_optional_property(lua, &mut properties, "Transparency", &opacity)?;
+            set_fill_or_thickness(lua, &mut properties, &thickness)?;
+            push_immediate(scene, "Quad", properties)
+        },
+    )?;
+    install_immediate_fn(
+        lua,
+        &immediate,
+        "Text",
+        scene,
+        |lua,
+         scene,
+         (position, font, size, color, opacity, text, center): (
+            Value,
+            Value,
+            Value,
+            Value,
+            Value,
+            Value,
+            Value,
+        )| {
+            let mut properties = immediate_defaults("Text")?;
+            set_checked_property(lua, &mut properties, "Position", &position)?;
+            set_checked_property(lua, &mut properties, "Font", &font)?;
+            set_checked_property(lua, &mut properties, "Size", &size)?;
+            set_checked_property(lua, &mut properties, "Color", &color)?;
+            set_optional_property(lua, &mut properties, "Transparency", &opacity)?;
+            set_checked_property(lua, &mut properties, "Text", &text)?;
+            set_optional_property(lua, &mut properties, "Center", &center)?;
+            push_immediate(scene, "Text", properties)
+        },
+    )?;
+    install_immediate_fn(
+        lua,
+        &immediate,
+        "OutlinedText",
+        scene,
+        |lua,
+         scene,
+         (
+            position,
+            font,
+            size,
+            color,
+            opacity,
+            outline_color,
+            outline_opacity,
+            text,
+            center,
+        ): (
+            Value,
+            Value,
+            Value,
+            Value,
+            Value,
+            Value,
+            Value,
+            Value,
+            Value,
+        )| {
+            let mut properties = immediate_defaults("Text")?;
+            properties.insert("Outline".into(), json!(true));
+            set_checked_property(lua, &mut properties, "Position", &position)?;
+            set_checked_property(lua, &mut properties, "Font", &font)?;
+            set_checked_property(lua, &mut properties, "Size", &size)?;
+            set_checked_property(lua, &mut properties, "Color", &color)?;
+            set_optional_property(lua, &mut properties, "Transparency", &opacity)?;
+            set_checked_property(lua, &mut properties, "OutlineColor", &outline_color)?;
+            set_optional_property(lua, &mut properties, "OutlineOpacity", &outline_opacity)?;
+            set_checked_property(lua, &mut properties, "Text", &text)?;
+            set_optional_property(lua, &mut properties, "Center", &center)?;
+            push_immediate(scene, "Text", properties)
+        },
+    )?;
+    immediate.set_readonly(true);
+    globals.set("DrawingImmediate", immediate)
+}
+
 pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     let scene = Rc::new(RefCell::new(Scene {
         world: ctx.clone(),
         next_id: 0,
         objects: BTreeMap::new(),
+        objects_bytes: 0,
+        immediate_pending: Vec::new(),
+        immediate_pending_bytes: 0,
+        immediate_published: Vec::new(),
+        immediate_published_bytes: 0,
     }));
     lua.set_app_data(scene.clone());
     let globals = lua.globals();
@@ -993,6 +1413,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     super::closures::mark_executor_closure(lua, &to_svg_fn)?;
     drawing.set("ToSVG", to_svg_fn)?;
     globals.set("Drawing", drawing)?;
+    install_immediate(lua, &globals, &scene)?;
 
     let scene_for_is_render = scene.clone();
     let is_render_obj = lua.create_function(move |_, object: Value| {
@@ -1033,6 +1454,11 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     let clear_draw_cache = lua.create_function(move |_, ()| {
         let mut scene = scene.borrow_mut();
         scene.objects.clear();
+        scene.objects_bytes = 0;
+        scene.immediate_pending.clear();
+        scene.immediate_pending_bytes = 0;
+        scene.immediate_published.clear();
+        scene.immediate_published_bytes = 0;
         sync_world(&scene);
         Ok(())
     })?;
@@ -1158,6 +1584,11 @@ mod sunc_parity_tests {
                     explicit_size: false,
                 },
             )]),
+            objects_bytes: 0,
+            immediate_pending: Vec::new(),
+            immediate_pending_bytes: 0,
+            immediate_published: Vec::new(),
+            immediate_published_bytes: 0,
         }));
         let foreign_obj = lua.create_userdata(DrawingHandle {
             scene: foreign_scene,
@@ -1485,6 +1916,684 @@ mod sunc_parity_tests {
         let cleared_frame = super::super::gui::render(&world)?;
         assert!(cleared_frame["drawings"].as_array().unwrap().is_empty());
         assert!(cleared_frame["gui"].as_array().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn drawing_immediate_renders_all_seven_primitives_drains_on_publish_and_isolates_closures(
+    ) -> Result<()> {
+        let (lua, world) = full_host_setup()?;
+        lua.load(
+            r#"
+            assert(type(DrawingImmediate) == "table")
+            assert(table.isfrozen(DrawingImmediate) == true)
+            assert(not pcall(function() DrawingImmediate.Line = function() end end))
+
+            local methods = { "Line", "Circle", "Rectangle", "Triangle", "Quad", "Text", "OutlinedText" }
+            local immediate_set = {}
+            for _, name in ipairs(methods) do
+                local fn_val = DrawingImmediate[name]
+                assert(type(fn_val) == "function", "missing DrawingImmediate." .. name)
+                assert(iscclosure(fn_val), "expected C closure for DrawingImmediate." .. name)
+                assert(isexecutorclosure(fn_val), "expected executor closure for DrawingImmediate." .. name)
+                assert(debug.info(fn_val, "n") == name, "expected debug name for DrawingImmediate." .. name)
+                immediate_set[fn_val] = name
+            end
+
+            assert(getrenv().DrawingImmediate == nil)
+            assert(getgenv().DrawingImmediate == DrawingImmediate)
+            for _, candidate in ipairs(filtergc("function", { IgnoreExecutor = true })) do
+                assert(not isexecutorclosure(candidate))
+                assert(immediate_set[candidate] == nil, "DrawingImmediate leaked into filtergc IgnoreExecutor")
+            end
+
+            -- Retained object must survive immediate drain across frames.
+            local retained = Drawing.new("Line")
+            retained.Visible = true
+            retained.From = Vector2.new(1, 1)
+            retained.To = Vector2.new(2, 2)
+
+            DrawingImmediate.Line(Vector2.new(10, 20), Vector2.new(30, 40), Color3.new(1, 0, 0), 0.5, 3)
+            DrawingImmediate.Circle(Vector2.new(50, 60), 15, Color3.new(0, 1, 0), 0.75, 24)
+            DrawingImmediate.Rectangle(Vector2.new(70, 80), Vector2.new(25, 12), Color3.new(0, 0, 1), nil, 4, 2)
+            DrawingImmediate.Triangle(Vector2.new(0, 0), Vector2.new(10, 0), Vector2.new(5, 10), Color3.new(1, 1, 0))
+            DrawingImmediate.Quad(Vector2.new(1, 1), Vector2.new(9, 1), Vector2.new(9, 9), Vector2.new(1, 9), Color3.new(1, 0, 1), 0.8, 1.5)
+            DrawingImmediate.Text(Vector2.new(12, 14), Drawing.Fonts.Monospace, 18, Color3.new(1, 1, 1), 0.9, "IMM <tag>", true)
+            DrawingImmediate.OutlinedText(Vector2.new(22, 24), Drawing.Fonts.UI, 16, Color3.new(1, 1, 1), 1, Color3.new(0, 0, 0), 0.6, "OUTLINE", false)
+
+            local svg = Drawing.ToSVG(300, 200)
+            assert(svg:find("<line", 1, true) ~= nil)
+            assert(svg:find("<polygon", 1, true) ~= nil)
+            assert(svg:find('rx="4" ry="4"', 1, true) ~= nil)
+            assert(svg:find("IMM &lt;tag&gt;", 1, true) ~= nil)
+            assert(svg:find('paint-order="stroke"', 1, true) ~= nil)
+            assert(svg:find('stroke-opacity="0.6"', 1, true) ~= nil)
+            "#,
+        )
+        .exec()?;
+
+        // Same-frame publish sees immediate_pending immediately, and push_immediate did not leak into world.effects.
+        publish(&lua)?;
+        let frame1 = super::super::gui::render(&world)?;
+        let drawings1 = frame1["drawings"].as_array().unwrap();
+        assert_eq!(drawings1.len(), 8);
+        let ids1: std::collections::HashSet<u64> =
+            drawings1.iter().map(|d| d["id"].as_u64().unwrap()).collect();
+        assert_eq!(ids1.len(), 8);
+        assert_eq!(frame1["gui"].as_array().unwrap().len(), 1);
+        assert_eq!(drawings1[2]["kind"], "Circle");
+        assert_eq!(drawings1[2]["properties"]["Filled"], true);
+        assert_eq!(drawings1[3]["kind"], "Square");
+        assert_eq!(drawings1[3]["properties"]["Rounding"], 4.0);
+        assert_eq!(drawings1[3]["properties"]["Filled"], false);
+        assert_eq!(drawings1[7]["properties"]["Outline"], true);
+        assert_eq!(drawings1[7]["properties"]["OutlineOpacity"], 0.6);
+
+        // Rotate pending -> published at end of frame; two consecutive publishes render the same frame non-destructively.
+        end_frame(&lua);
+        for _ in 0..2 {
+            clear_published(&world);
+            publish(&lua)?;
+            let frame_repeat = super::super::gui::render(&world)?;
+            assert_eq!(frame_repeat["drawings"].as_array().unwrap().len(), 8);
+            assert_eq!(frame_repeat["gui"].as_array().unwrap().len(), 1);
+        }
+
+        // Next frame with no immediate draws rotates empty pending -> published, retaining only Drawing.new.
+        end_frame(&lua);
+        clear_published(&world);
+        publish(&lua)?;
+        let frame2 = super::super::gui::render(&world)?;
+        let drawings2 = frame2["drawings"].as_array().unwrap();
+        assert_eq!(drawings2.len(), 1);
+        assert_eq!(drawings2[0]["kind"], "Line");
+        assert!(frame2["gui"].as_array().unwrap().is_empty());
+
+        lua.load(
+            r#"
+            local svg2 = Drawing.ToSVG(300, 200)
+            assert(svg2:find("IMM &lt;tag&gt;", 1, true) == nil)
+            assert(svg2:find("OUTLINE", 1, true) == nil)
+            assert(svg2:find("<line", 1, true) ~= nil)
+
+            -- cleardrawcache clears retained, pending, and published draws.
+            DrawingImmediate.Circle(Vector2.new(5, 5), 8, Color3.new(1, 0, 0))
+            cleardrawcache()
+            local svg_cleared = Drawing.ToSVG(300, 200)
+            assert(svg_cleared:find("<line", 1, true) == nil)
+            assert(svg_cleared:find("<polygon", 1, true) == nil)
+            "#,
+        )
+        .exec()?;
+
+        // Also confirm cleardrawcache clears immediate_published even after end_frame.
+        lua.load("DrawingImmediate.Circle(Vector2.new(5, 5), 8, Color3.new(1, 0, 0))")
+            .exec()?;
+        end_frame(&lua);
+        lua.load("cleardrawcache()").exec()?;
+        publish(&lua)?;
+        let frame_cleared = super::super::gui::render(&world)?;
+        assert!(frame_cleared["drawings"].as_array().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn drawing_immediate_validates_all_arguments_and_enforces_limits() -> Result<()> {
+        let (lua, world) = full_host_setup()?;
+        lua.load(
+            r#"
+            local ok_v = Vector2.new(10, 20)
+            local ok_c = Color3.new(1, 0.5, 0)
+            local inf_v = Vector2.new(math.huge, 0)
+            local huge_v = Vector2.new(1e7, 0)
+            local nan_c = Color3.new(0 / 0, 0, 0)
+
+            -- Type / range checks across all 7 primitives
+            assert(not pcall(DrawingImmediate.Line, "bad", ok_v, ok_c))
+            assert(not pcall(DrawingImmediate.Line, ok_v, inf_v, ok_c))
+            assert(not pcall(DrawingImmediate.Line, ok_v, huge_v, ok_c))
+            assert(not pcall(DrawingImmediate.Line, ok_v, ok_v, "bad"))
+            assert(not pcall(DrawingImmediate.Line, ok_v, ok_v, nan_c))
+            assert(not pcall(DrawingImmediate.Line, ok_v, ok_v, ok_c, -0.1))
+            assert(not pcall(DrawingImmediate.Line, ok_v, ok_v, ok_c, 1.1))
+            assert(not pcall(DrawingImmediate.Line, ok_v, ok_v, ok_c, 1, -1))
+
+            assert(not pcall(DrawingImmediate.Circle, ok_v, -1, ok_c))
+            assert(not pcall(DrawingImmediate.Circle, ok_v, 10, ok_c, 1, -1))
+            assert(not pcall(DrawingImmediate.Circle, ok_v, 10, ok_c, 1, 1025))
+            assert(not pcall(DrawingImmediate.Circle, ok_v, 10, ok_c, 1, 4.5))
+            assert(not pcall(DrawingImmediate.Circle, ok_v, 10, ok_c, 1, 12, -0.5))
+
+            assert(not pcall(DrawingImmediate.Rectangle, ok_v, "bad", ok_c))
+            assert(not pcall(DrawingImmediate.Rectangle, ok_v, ok_v, ok_c, 1, -2))
+            assert(not pcall(DrawingImmediate.Rectangle, ok_v, ok_v, ok_c, 1, 2, -1))
+
+            assert(not pcall(DrawingImmediate.Triangle, ok_v, ok_v, "bad", ok_c))
+            assert(not pcall(DrawingImmediate.Triangle, ok_v, ok_v, ok_v, ok_c, 2))
+
+            assert(not pcall(DrawingImmediate.Quad, ok_v, ok_v, ok_v, "bad", ok_c))
+            assert(not pcall(DrawingImmediate.Quad, ok_v, ok_v, ok_v, ok_v, ok_c, 1, -1))
+
+            assert(not pcall(DrawingImmediate.Text, ok_v, 4, 16, ok_c, 1, "hi"))
+            assert(not pcall(DrawingImmediate.Text, ok_v, 1.5, 16, ok_c, 1, "hi"))
+            assert(not pcall(DrawingImmediate.Text, ok_v, 0, -1, ok_c, 1, "hi"))
+            assert(not pcall(DrawingImmediate.Text, ok_v, 0, 16, ok_c, 1, "\255\254"))
+            assert(not pcall(DrawingImmediate.Text, ok_v, 0, 16, ok_c, 1, "hi", "not-bool"))
+
+            assert(not pcall(DrawingImmediate.OutlinedText, ok_v, 0, 16, ok_c, 1, "bad", 1, "hi"))
+            assert(not pcall(DrawingImmediate.OutlinedText, ok_v, 0, 16, ok_c, 1, ok_c, 1.5, "hi"))
+            assert(not pcall(DrawingImmediate.OutlinedText, ok_v, 0, 16, ok_c, 1, ok_c, -0.1, "hi"))
+            assert(not pcall(DrawingImmediate.OutlinedText, ok_v, 0, 16, ok_c, 1, ok_c, "bad", "hi"))
+            assert(not pcall(DrawingImmediate.OutlinedText, ok_v, 0, 16, ok_c, 1, ok_c, 1, 123))
+
+            -- nil outline_opacity defaults to 1 (matching opacity)
+            DrawingImmediate.OutlinedText(ok_v, 0, 16, ok_c, nil, ok_c, nil, "OPT")
+            local svg = Drawing.ToSVG(200, 200)
+            assert(svg:find('stroke-opacity="1"', 1, true) ~= nil)
+            assert(svg:find('opacity="1"', 1, true) ~= nil)
+            cleardrawcache()
+            "#,
+        )
+        .exec()?;
+
+        // push_immediate must NOT write SCENE_KEY into world.effects and must enforce MAX_SCENE_BYTES.
+        clear_published(&world);
+        lua.load(
+            r#"
+            local ok_v = Vector2.new(10, 20)
+            local ok_c = Color3.new(1, 0.5, 0)
+            DrawingImmediate.Line(ok_v, ok_v, ok_c)
+            "#,
+        )
+        .exec()?;
+        assert!(world.borrow().effects.get(SCENE_KEY).is_none());
+        lua.load(
+            r#"
+            cleardrawcache()
+            local ok_v = Vector2.new(10, 20)
+            local ok_c = Color3.new(1, 0.5, 0)
+            local big = string.rep("x", 120 * 1024)
+            for _ = 1, 8 do
+                DrawingImmediate.Text(ok_v, 0, 16, ok_c, 1, big)
+            end
+            assert(not pcall(DrawingImmediate.Text, ok_v, 0, 16, ok_c, 1, big))
+            cleardrawcache()
+
+            -- Bound on immediate draw count per frame
+            for _ = 1, 2048 do
+                DrawingImmediate.Line(ok_v, ok_v, ok_c)
+            end
+            assert(not pcall(DrawingImmediate.Line, ok_v, ok_v, ok_c))
+            cleardrawcache()
+            DrawingImmediate.Line(ok_v, ok_v, ok_c)
+            cleardrawcache()
+
+            -- new_object also enforces MAX_SCENE_BYTES against persistent objects + new object
+            for _ = 1, 8 do
+                local t = Drawing.new("Text")
+                t.Text = big
+            end
+            local t9 = Drawing.new("Text")
+            t9.Text = string.rep("y", 62900)
+            assert(not pcall(Drawing.new, "Square"))
+            cleardrawcache()
+            "#,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn session_drawing_immediate_double_buffers_without_leaking_poll_effects_and_isolates_actor_vm(
+    ) -> Result<()> {
+        let mut session = super::super::session::Session::new();
+        let snapshot = json!({
+            "version": 1,
+            "sequence": 0,
+            "game": "game",
+            "services": { "RunService": "run", "Workspace": "workspace" },
+            "nodes": [
+                { "id": "game", "class_name": "DataModel", "name": "game", "parent": null, "properties": {} },
+                { "id": "run", "class_name": "RunService", "name": "RunService", "parent": "game", "properties": {} },
+                { "id": "workspace", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {} },
+                { "id": "actor", "class_name": "Actor", "name": "Actor", "parent": "workspace", "properties": {} }
+            ]
+        });
+        let init = session
+            .request_value_with_world(&json!({"op": "init", "snapshot": snapshot, "memory_mb": 32}), None)
+            .map_err(error)?;
+        assert_eq!(init["ok"], true, "{init}");
+
+        let setup_exec = session
+            .request_value_with_world(
+                &json!({
+                    "op": "execute",
+                    "source": r#"
+                        retained = Drawing.new("Square")
+                        retained.Visible = true
+                        retained.Position = Vector2.new(10, 10)
+                        retained.Size = Vector2.new(30, 30)
+
+                        _G.draw_imm = true
+                        game:GetService("RunService").RenderStepped:Connect(function()
+                            if _G.draw_imm then
+                                DrawingImmediate.Line(Vector2.new(1, 2), Vector2.new(30, 40), Color3.new(1, 0, 0), 0.8, 2)
+                            end
+                        end)
+
+                        -- Actor VM: verify executor closure isolation and set up per-frame immediate draws (>2048 total across 10 polls).
+                        local actor = workspace.Actor
+                        run_on_actor(actor, [[
+                            assert(getrenv().DrawingImmediate == nil)
+                            assert(getgenv().DrawingImmediate == DrawingImmediate)
+                            assert(isexecutorclosure(DrawingImmediate.Line) == true)
+                            for _, fn_val in ipairs(filtergc("function", { IgnoreExecutor = true })) do
+                                assert(fn_val ~= DrawingImmediate.Line)
+                                assert(fn_val ~= DrawingImmediate.OutlinedText)
+                            end
+                            _G.actor_draw = true
+                            game:GetService("RunService").RenderStepped:Connect(function()
+                                if _G.actor_draw then
+                                    for i = 1, 250 do
+                                        DrawingImmediate.Line(Vector2.new(0, i), Vector2.new(10, i), Color3.new(0, 1, 0))
+                                    end
+                                end
+                            end)
+                        ]])
+                    "#
+                }),
+                None,
+            )
+            .map_err(error)?;
+        assert_eq!(setup_exec["ok"], true, "{setup_exec}");
+
+        // 10 consecutive polls: no drawing_scene in poll replies, no Actor task errors (250*10 = 2500 > 2048).
+        for step_idx in 0..10 {
+            let polled = session
+                .request_value_with_world(&json!({"op": "poll", "timeout_ms": 200}), None)
+                .map_err(error)?;
+            assert_eq!(polled["ok"], true, "poll {step_idx}: {polled}");
+            assert!(
+                polled.get("drawing_scene").is_none(),
+                "DrawingImmediate leaked drawing_scene into poll {step_idx}: {polled}"
+            );
+            assert!(
+                polled["task_errors"].as_array().is_some_and(Vec::is_empty),
+                "unexpected root task_errors at poll {step_idx}: {polled}"
+            );
+            for actor_row in polled["actor_runtime"].as_array().unwrap() {
+                assert!(
+                    actor_row["task_errors"].as_array().is_some_and(Vec::is_empty),
+                    "unexpected actor task_errors at poll {step_idx}: {actor_row}"
+                );
+                assert_eq!(
+                    actor_row["pending_tasks"].as_u64(),
+                    Some(0),
+                    "unexpected actor pending_tasks at poll {step_idx}: {actor_row}"
+                );
+            }
+        }
+
+        // Two back-to-back render calls both return the 1 retained Square + 1 immediate Line (no 10x ghosting, no double-drain).
+        let render1 = session
+            .request_value_with_world(&json!({"op": "render"}), None)
+            .map_err(error)?;
+        let render2 = session
+            .request_value_with_world(&json!({"op": "render"}), None)
+            .map_err(error)?;
+        for (rendered, idx) in [(&render1, 1), (&render2, 2)] {
+            assert_eq!(rendered["ok"], true, "render {idx}: {rendered}");
+            let drawings = rendered["frame"]["drawings"].as_array().unwrap();
+            assert_eq!(drawings.len(), 2, "render {idx}: {rendered}");
+            assert_eq!(drawings[0]["kind"], "Square");
+            assert_eq!(drawings[1]["kind"], "Line");
+        }
+        assert_eq!(render1["frame"]["drawings"], render2["frame"]["drawings"]);
+
+        // Verify Actor VM holds only 1 frame's 250 immediate lines (not 2500) via ToSVG inside Actor.
+        let actor_count_check = session
+            .request_value_with_world(
+                &json!({
+                    "op": "execute",
+                    "source": r#"
+                        _G.draw_imm = false
+                        local svg = run_on_actor(workspace.Actor, [[
+                            _G.actor_draw = false
+                            return Drawing.ToSVG(200, 400)
+                        ]])
+                        local _, count = string.gsub(svg, "<line ", "")
+                        assert(count == 250, "expected 250 actor lines, got " .. tostring(count))
+                    "#
+                }),
+                None,
+            )
+            .map_err(error)?;
+        assert_eq!(actor_count_check["ok"], true, "{actor_count_check}");
+
+        // One more poll with no draws rotates empty pending -> published in both root and Actor VMs.
+        let poll_empty = session
+            .request_value_with_world(&json!({"op": "poll"}), None)
+            .map_err(error)?;
+        assert_eq!(poll_empty["ok"], true, "{poll_empty}");
+        assert!(
+            poll_empty.get("drawing_scene").is_none(),
+            "unexpected drawing_scene on empty poll: {poll_empty}"
+        );
+
+        let render_after_empty = session
+            .request_value_with_world(&json!({"op": "render"}), None)
+            .map_err(error)?;
+        assert_eq!(render_after_empty["ok"], true, "{render_after_empty}");
+        let drawings_after = render_after_empty["frame"]["drawings"].as_array().unwrap();
+        assert_eq!(drawings_after.len(), 1, "{render_after_empty}");
+        assert_eq!(drawings_after[0]["kind"], "Square");
+
+        let actor_cleared_check = session
+            .request_value_with_world(
+                &json!({
+                    "op": "execute",
+                    "source": r#"
+                        local svg = run_on_actor(workspace.Actor, [[ return Drawing.ToSVG(200, 400) ]])
+                        assert(svg:find("<line", 1, true) == nil, "actor immediate draws did not drain: " .. svg)
+                    "#
+                }),
+                None,
+            )
+            .map_err(error)?;
+        assert_eq!(actor_cleared_check["ok"], true, "{actor_cleared_check}");
+        Ok(())
+    }
+
+    #[test]
+    fn retained_mutations_respect_active_immediate_bytes_and_preempted_frame_rotates_once()
+    -> Result<()> {
+        // 1. Combined retained + immediate growth across MAX_SCENE_BYTES and thickness == 0 (filled).
+        let (lua, world) = full_host_setup()?;
+        let ok: bool = lua
+            .load(
+                r##"
+                -- thickness = 0 produces filled shape (same as nil).
+                DrawingImmediate.Circle(Vector2.new(20, 20), 8, Color3.new(1, 0, 0), 1, 12, 0)
+                local svg_zero = Drawing.ToSVG(100, 100)
+                assert(svg_zero:find('fill="rgb(255,0,0)"', 1, true), svg_zero)
+                cleardrawcache()
+
+                -- Fill ~920 KiB of immediate text, then verify retained Drawing.new / set_property
+                -- rejects crossing 1 MiB instead of silently blanking sync_world.
+                local big = string.rep("x", 105 * 1024)
+                for i = 1, 9 do
+                    DrawingImmediate.Text(Vector2.new(i, 10), 0, 14, Color3.new(1, 1, 1), 1, big, false)
+                end
+                local retained = Drawing.new("Text")
+                retained.Visible = true
+                local ok_big, err_big = pcall(function()
+                    retained.Text = string.rep("y", 120 * 1024)
+                end)
+                assert(not ok_big and tostring(err_big):find("Drawing scene exceeds 1 MiB", 1, true), tostring(err_big))
+                retained.Text = "ok"
+                return true
+            "##,
+            )
+            .eval()?;
+        assert!(ok);
+        // After end_frame moves the ~920 KiB into immediate_published, retained set_property must
+        // STILL account for immediate_published_bytes and reject crossing 1 MiB.
+        end_frame(&lua);
+        let ok_pub: bool = lua
+            .load(
+                r#"
+                local r2 = Drawing.new("Text")
+                local ok2, err2 = pcall(function()
+                    r2.Text = string.rep("z", 120 * 1024)
+                end)
+                assert(not ok2 and tostring(err2):find("Drawing scene exceeds 1 MiB", 1, true), tostring(err2))
+                return true
+            "#,
+            )
+            .eval()?;
+        assert!(ok_pub);
+        publish(&lua)?;
+        let published = scene(&world);
+        assert_eq!(published.as_array().unwrap().len(), 11);
+
+        // 2. Preempted RenderStepped callback across two frame_phases::step calls must NOT
+        // split half-frames or ghost into the next frame.
+        let snapshot2 = json!({
+            "version": 1,
+            "sequence": 1,
+            "root": "game",
+            "services": { "Workspace": "workspace", "RunService": "run_service" },
+            "nodes": [
+                { "id": "game", "class_name": "DataModel", "name": "Game", "parent": null, "properties": {} },
+                { "id": "workspace", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {} },
+                { "id": "run_service", "class_name": "RunService", "name": "RunService", "parent": "game", "properties": {} }
+            ]
+        });
+        let setup_frame_harness = || -> mlua::Result<(
+            Lua,
+            Rc<RefCell<super::super::world::World>>,
+            Rc<RefCell<super::super::scheduler::Scheduler>>,
+        )> {
+            let world = Rc::new(RefCell::new(
+                super::super::world::World::from_snapshot(&snapshot2, None).map_err(error)?,
+            ));
+            let lua = Lua::new();
+            let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+            super::super::scheduler::install(&lua, &scheduler)?;
+            super::super::install_bindings(&lua, &world)?;
+            lua.globals().set(
+                "native_overrun",
+                lua.create_function(|_, ()| {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    Ok(())
+                })?,
+            )?;
+            Ok((lua, world, scheduler))
+        };
+        let line_to_ys = |world: &Rc<RefCell<super::super::world::World>>| -> Vec<f64> {
+            scene(world)
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["properties"]["To"]["$vector2"][1].as_f64().unwrap())
+                .collect()
+        };
+
+        // 1. Preempted RenderStepped callback finishes in a follow-up step and rotates once.
+        let (lua2, world2, scheduler) = setup_frame_harness()?;
+        lua2.load(
+            r#"
+            _G.frame_num = 0
+            game:GetService("RunService").RenderStepped:Connect(function()
+                _G.frame_num += 1
+                DrawingImmediate.Line(Vector2.new(0, 0), Vector2.new(10, _G.frame_num), Color3.new(1, 0, 0), 1, 1)
+                if _G.frame_num == 1 then
+                    native_overrun()
+                    for _ = 1, 8 do end
+                end
+                DrawingImmediate.Line(Vector2.new(10, 0), Vector2.new(20, _G.frame_num), Color3.new(0, 1, 0), 1, 1)
+            end)
+        "#,
+        )
+        .exec()?;
+        let started = std::time::Instant::now();
+        let r1 = super::super::frame_phases::step(
+            &lua2,
+            &world2,
+            &scheduler,
+            started,
+            1.0 / 60.0,
+            std::time::Duration::from_millis(1),
+        )?;
+        assert!(r1.preempted > 0, "expected frame 1 RenderStepped to preempt: {r1:?}");
+        let r2 = super::super::frame_phases::step(
+            &lua2,
+            &world2,
+            &scheduler,
+            started,
+            1.0 / 60.0,
+            std::time::Duration::from_millis(500),
+        )?;
+        assert_eq!(r2.preempted, 0);
+        assert_eq!(lua2.globals().get::<i64>("frame_num")?, 1);
+        publish(&lua2)?;
+        assert_eq!(
+            line_to_ys(&world2),
+            vec![1.0, 1.0],
+            "frame 1 must publish both pre- and post-preemption lines together"
+        );
+        let r3 = super::super::frame_phases::step(
+            &lua2,
+            &world2,
+            &scheduler,
+            started,
+            1.0 / 60.0,
+            std::time::Duration::from_millis(500),
+        )?;
+        assert_eq!(r3.preempted, 0);
+        assert_eq!(lua2.globals().get::<i64>("frame_num")?, 2);
+        publish(&lua2)?;
+        assert_eq!(
+            line_to_ys(&world2),
+            vec![2.0, 2.0],
+            "frame 2 must contain only frame 2's 2 lines (no ghosting from frame 1)"
+        );
+
+        // 2. FPS-capped idle poll preserves immediate_published without blanking.
+        lua2.load("setfpscap(30)").exec()?;
+        let r_cap_frame = super::super::frame_phases::step(
+            &lua2,
+            &world2,
+            &scheduler,
+            started,
+            1.0 / 30.0,
+            std::time::Duration::from_millis(500),
+        )?;
+        assert_eq!(r_cap_frame.preempted, 0);
+        assert_eq!(lua2.globals().get::<i64>("frame_num")?, 3);
+        let r_cap_idle = super::super::frame_phases::step(
+            &lua2,
+            &world2,
+            &scheduler,
+            started,
+            0.005,
+            std::time::Duration::from_millis(500),
+        )?;
+        assert_eq!(r_cap_idle.preempted, 0);
+        assert_eq!(lua2.globals().get::<i64>("frame_num")?, 3);
+        publish(&lua2)?;
+        assert_eq!(
+            line_to_ys(&world2),
+            vec![3.0, 3.0],
+            "FPS-capped idle poll must preserve the last published frame's immediate draws"
+        );
+
+        // 3. Preempted callback cancelled externally between steps still rotates end_frame
+        // before admitting the next frame (zero frame-1 ghosting into frame 2).
+        let (lua3, world3, scheduler3) = setup_frame_harness()?;
+        lua3.load(
+            r#"
+            _G.frame_num = 0
+            game:GetService("RunService").RenderStepped:Connect(function()
+                _G.frame_num += 1
+                if _G.frame_num == 1 then
+                    _G.preempted_thread = coroutine.running()
+                end
+                DrawingImmediate.Line(Vector2.new(0, 0), Vector2.new(10, _G.frame_num), Color3.new(1, 0, 0), 1, 1)
+                if _G.frame_num == 1 then
+                    native_overrun()
+                    for _ = 1, 8 do end
+                end
+                DrawingImmediate.Line(Vector2.new(10, 0), Vector2.new(20, _G.frame_num), Color3.new(0, 1, 0), 1, 1)
+            end)
+        "#,
+        )
+        .exec()?;
+        let c1 = super::super::frame_phases::step(
+            &lua3,
+            &world3,
+            &scheduler3,
+            started,
+            1.0 / 60.0,
+            std::time::Duration::from_millis(1),
+        )?;
+        assert!(c1.preempted > 0, "expected frame 1 to preempt before cancellation: {c1:?}");
+        lua3.load("task.cancel(_G.preempted_thread)").exec()?;
+        let c2 = super::super::frame_phases::step(
+            &lua3,
+            &world3,
+            &scheduler3,
+            started,
+            1.0 / 60.0,
+            std::time::Duration::from_millis(500),
+        )?;
+        assert_eq!(c2.preempted, 0);
+        assert_eq!(lua3.globals().get::<i64>("frame_num")?, 2);
+        publish(&lua3)?;
+        assert_eq!(
+            line_to_ys(&world3),
+            vec![2.0, 2.0],
+            "cancelling a preempted callback must rotate end_frame before frame 2 draws"
+        );
+
+        // 4. Preempted RunService:BindToRenderStep callback stays tracked across steps.
+        let (lua4, world4, scheduler4) = setup_frame_harness()?;
+        lua4.load(
+            r#"
+            _G.frame_num = 0
+            game:GetService("RunService"):BindToRenderStep("esp_immediate", 100, function()
+                _G.frame_num += 1
+                DrawingImmediate.Line(Vector2.new(0, 0), Vector2.new(10, _G.frame_num), Color3.new(1, 0, 0), 1, 1)
+                if _G.frame_num == 1 then
+                    native_overrun()
+                    for _ = 1, 8 do end
+                end
+                DrawingImmediate.Line(Vector2.new(10, 0), Vector2.new(20, _G.frame_num), Color3.new(0, 1, 0), 1, 1)
+            end)
+        "#,
+        )
+        .exec()?;
+        let b1 = super::super::frame_phases::step(
+            &lua4,
+            &world4,
+            &scheduler4,
+            started,
+            1.0 / 60.0,
+            std::time::Duration::from_millis(1),
+        )?;
+        assert!(b1.preempted > 0, "expected BindToRenderStep frame 1 to preempt: {b1:?}");
+        let b2 = super::super::frame_phases::step(
+            &lua4,
+            &world4,
+            &scheduler4,
+            started,
+            1.0 / 60.0,
+            std::time::Duration::from_millis(500),
+        )?;
+        assert_eq!(b2.preempted, 0);
+        assert_eq!(lua4.globals().get::<i64>("frame_num")?, 1);
+        publish(&lua4)?;
+        assert_eq!(
+            line_to_ys(&world4),
+            vec![1.0, 1.0],
+            "BindToRenderStep preemption must publish both frame 1 lines together"
+        );
+        let b3 = super::super::frame_phases::step(
+            &lua4,
+            &world4,
+            &scheduler4,
+            started,
+            1.0 / 60.0,
+            std::time::Duration::from_millis(500),
+        )?;
+        assert_eq!(b3.preempted, 0);
+        assert_eq!(lua4.globals().get::<i64>("frame_num")?, 2);
+        publish(&lua4)?;
+        assert_eq!(
+            line_to_ys(&world4),
+            vec![2.0, 2.0],
+            "BindToRenderStep frame 2 must contain only frame 2's 2 lines"
+        );
         Ok(())
     }
 }

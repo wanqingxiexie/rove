@@ -256,6 +256,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     super::closures::set_cname(lua, &calling, "getcallingscript")?;
     globals.set("getcallingscript", calling.clone())?;
     globals.set("getcaller", calling)?;
+    if let Ok(Value::Function(current)) = globals.raw_get::<Value>("getcurrentthread") {
+        super::closures::set_cname(lua, &current, "getcurrentthread")?;
+        globals.set("getthread", current)?;
+    }
     // Ownership instrumentation runs inside the native, yieldable entry points,
     // preserving the standard coroutine API's actual C-closure representation.
     super::closures::wrap_coroutine_entries(lua)?;

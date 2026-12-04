@@ -418,3 +418,24 @@ fn full_bindings_keep_nested_resume_preemptible_and_preserve_owner() {
         );
     }
 }
+
+#[test]
+fn getthread_aliases_getcurrentthread_and_is_isolated_executor_closure() {
+    let (lua, _scheduler, _world, _script) = setup();
+    lua.load(
+        r#"
+        assert(rawequal(getthread, getcurrentthread))
+        assert(type(getthread()) == "thread")
+        local ok, same = coroutine.resume(coroutine.create(function()
+            return getthread() == coroutine.running()
+        end))
+        assert(ok and same == true)
+        assert(iscclosure(getthread) == true)
+        assert(isexecutorclosure(getthread) == true)
+        assert(getrenv().getthread == nil)
+        assert(debug.info(getcurrentthread, "n") == "getcurrentthread")
+    "#,
+    )
+    .exec()
+    .unwrap();
+}
