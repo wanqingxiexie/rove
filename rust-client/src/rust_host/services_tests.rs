@@ -3146,3 +3146,86 @@ fn get_tagged_index_matches_a_full_scan_through_random_edits() {
         end
     "#).exec().unwrap();
 }
+
+#[test]
+fn text_service_get_text_size_coerces_font_enum_strings_numbers_and_rejects_invalid() {
+    use crate::engine_services::{TextRequest, TextServiceBackend};
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingBackend(Arc<Mutex<Vec<(String, i64, i64)>>>);
+    impl TextServiceBackend for RecordingBackend {
+        fn handle(&self, request: &TextRequest) -> Result<serde_json::Value, String> {
+            let TextRequest::Bounds { payload, .. } = request else {
+                return Err("unexpected request kind".into());
+            };
+            let font = &payload["font"];
+            self.0.lock().unwrap().push((
+                font["family"].as_str().unwrap().to_owned(),
+                font["weight"].as_i64().unwrap(),
+                font["style"].as_i64().unwrap(),
+            ));
+            Ok(json!([48.0, 16.0]))
+        }
+    }
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let measure_ctx = crate::engine_text_measure::Context::new(Some(Arc::new(RecordingBackend(
+        recorded.clone(),
+    ))));
+    let _scope = crate::engine_text_measure::enter(&measure_ctx);
+
+    let snapshot = json!({"version":1,"sequence":1,"services":{"TextService":"text"},"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
+        {"id":"text","class_name":"TextService","name":"TextService","parent":"game","properties":{},"server_owned":true}
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    super::numeric::install(&lua).unwrap();
+    super::enums::install(&lua).unwrap();
+    super::misc_values::install(&lua, &world).unwrap();
+    world::install(&lua, &world).unwrap();
+    signals::install(&lua, &world).unwrap();
+    services::install(&lua, &world).unwrap();
+
+    lua.load(
+        r#"
+        local textService = game:GetService("TextService")
+        local frame = Vector2.new(200, 200)
+
+        local byEnum = textService:GetTextSize("Hello", 16, Enum.Font.Oswald, frame)
+        local byName = textService:GetTextSize("Hello", 16, "Oswald", frame)
+        local byNumber = textService:GetTextSize("Hello", 16, 36, frame)
+        local byAlias = textService:GetTextSize("Hello", 16, "GothamSemibold", frame)
+        assert(byEnum == byName and byName == byNumber)
+        assert(byAlias.X > 0 and byAlias.Y > 0)
+
+        -- Shadowing global Font must not break GetTextSize.
+        Font = {}
+        local afterShadow = textService:GetTextSize("Hello", 16, "SourceSans", frame)
+        assert(afterShadow.X > 0 and afterShadow.Y > 0)
+
+        for _, bad in {Enum.Font.Unknown, "Unknown", 100, "NotAFont", Enum.Material.Plastic} do
+            local ok = pcall(function()
+                return textService:GetTextSize("Hello", 16, bad, frame)
+            end)
+            assert(not ok, "expected invalid font argument to fail: " .. tostring(bad))
+        end
+        local okNil = pcall(function()
+            return textService:GetTextSize("Hello", 16, nil, frame)
+        end)
+        assert(not okNil, "expected nil font argument to fail")
+    "#,
+    )
+    .exec()
+    .unwrap();
+
+    let calls = recorded.lock().unwrap();
+    assert_eq!(
+        *calls,
+        vec![
+            ("rbxasset://fonts/families/Oswald.json".into(), 400, 0),
+            ("rbxasset://fonts/families/GothamSSm.json".into(), 500, 0),
+            ("rbxasset://fonts/families/SourceSansPro.json".into(), 400, 0),
+        ]
+    );
+}

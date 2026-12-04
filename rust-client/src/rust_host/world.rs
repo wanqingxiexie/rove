@@ -2940,42 +2940,22 @@ pub(super) fn fire_attribute_changed(
 }
 
 /// Value-holder class the engine uses to expose an attribute as a child.
+/// Roblox only synthesizes NumberValue and Vector3Value (including Vector2,
+/// exposed with Z = 0) holders; strings, booleans, and other types are read
+/// via GetAttribute and must return nil from FindFirstChild("$Attribute...").
 fn attribute_child_class(value: &Json) -> Option<&'static str> {
-    // Vector2 attributes are exposed as a Vector3Value with z = 0. Client code
-    // (Roblox's own GridPosition consumer) reads `.Z` and only branches on
-    // Vector3Value/NumberValue holders.
-    if value.get("$vector2").is_some() {
+    if value.get("$vector2").is_some() || value.get("$vector3").is_some() {
         return Some("Vector3Value");
     }
-    if value.get("$vector3").is_some() {
-        return Some("Vector3Value");
+    if matches!(value, Json::Number(_)) {
+        return Some("NumberValue");
     }
-    if value.get("$color3").is_some() {
-        return Some("Color3Value");
-    }
-    if value.get("$cframe").is_some() {
-        return Some("CFrameValue");
-    }
-    if value.get("$brickcolor").is_some() {
-        return Some("BrickColorValue");
-    }
-    if value.get("$ray").is_some() {
-        return Some("RayValue");
-    }
-    if value.get("$instance_handle").is_some() || value.get("$ref").is_some() {
-        return Some("ObjectValue");
-    }
-    match value {
-        Json::Bool(_) => Some("BoolValue"),
-        Json::Number(_) => Some("NumberValue"),
-        Json::String(_) => Some("StringValue"),
-        _ => None,
-    }
+    None
 }
 
-/// The engine exposes every attribute as a `$Attribute<name>` child holding
-/// the value. Games walk children directly instead of calling GetAttribute,
-/// so keep these holders in sync.
+/// The engine exposes numeric and Vector2/Vector3 attributes as
+/// `$Attribute<name>` children holding the value. Games walk children directly
+/// instead of calling GetAttribute, so keep these holders in sync.
 pub(crate) fn sync_attribute_child(
     lua: &Lua,
     ctx: &WorldRef,
@@ -2988,7 +2968,7 @@ pub(crate) fn sync_attribute_child(
     }
     let child_name = format!("$Attribute{name}");
     let existing = attribute_holder(&ctx.borrow(), id, &child_name);
-    let Some(value) = value else {
+    let remove_synthetic = |existing: Option<String>| {
         if let Some(child) = existing.filter(|c| is_synthetic_attribute_holder_id(c)) {
             let mut world = ctx.borrow_mut();
             world.nodes.remove(&child);
@@ -2996,10 +2976,19 @@ pub(crate) fn sync_attribute_child(
                 index.remove(&(Box::<str>::from(id), Box::<str>::from(child_name.as_str())));
             }
         }
+    };
+    let Some(value) = value else {
+        remove_synthetic(existing);
         return Ok(());
     };
     let class = match attribute_child_class(value) {
         Some(class) => class,
+        None if !value.is_null() => {
+            // Type changed to one without a synthetic holder (e.g. number -> string):
+            // drop any stale synthetic holder instead of keeping a stale value.
+            remove_synthetic(existing);
+            return Ok(());
+        }
         None => {
             // A known null attribute keeps an existing holder on its own class
             // with its typed empty value so `.Value.X` style reads do not fault.

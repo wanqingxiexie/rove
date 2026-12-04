@@ -2635,3 +2635,88 @@ fn clones_share_source_values_and_stay_independent() {
     let sharing = parts.iter().filter(|p| parts.iter().filter(|q| p.shares_with(q)).count() >= 3).count();
     assert_eq!(sharing, 3);
 }
+
+#[test]
+fn attribute_holders_only_materialize_number_and_vector3_and_drop_stale_holders_on_retype() {
+    let snapshot = json!({"version":1,"sequence":1,"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}},
+        {"id":"part","class_name":"Part","name":"Target","parent":"ws","properties":{},
+            "attributes_known":true,
+            "attributes":{
+                "Title":"Crossroads",
+                "Enabled":true,
+                "Score":9,
+                "GridPos":{"$vector3":[1,2,3]},
+                "Grid2D":{"$vector2":[4,5]}
+            }},
+        {"id":"real_attr","class_name":"StringValue","name":"$AttributeRealString","parent":"part","properties":{"Value":"replicated"}}
+    ],"services":{"Workspace":"ws"}});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    super::numeric::install(&lua).unwrap();
+    super::signals::install(&lua, &world).unwrap();
+    super::world::install(&lua, &world).unwrap();
+    super::services::install(&lua, &world).unwrap();
+
+    lua.load(
+        r#"
+        local p = workspace.Target
+        assert(p:GetAttribute("Title") == "Crossroads")
+        assert(p:GetAttribute("Enabled") == true)
+        assert(p:FindFirstChild("$AttributeTitle") == nil)
+        assert(p:FindFirstChild("$AttributeEnabled") == nil)
+        assert(workspace:FindFirstChild("$AttributeTitle", true) == nil)
+        assert(workspace:FindFirstChild("$AttributeEnabled", true) == nil)
+
+        local score = p:FindFirstChild("$AttributeScore")
+        assert(score ~= nil and score.ClassName == "NumberValue" and score.Value == 9)
+        local grid = p:FindFirstChild("$AttributeGridPos")
+        assert(grid ~= nil and grid.ClassName == "Vector3Value" and grid.Value == Vector3.new(1, 2, 3))
+        local grid2d = p:FindFirstChild("$AttributeGrid2D")
+        assert(grid2d ~= nil and grid2d.ClassName == "Vector3Value" and grid2d.Value == Vector3.new(4, 5, 0))
+        local real = p:FindFirstChild("$AttributeRealString")
+        assert(real ~= nil and real.ClassName == "StringValue" and real.Value == "replicated")
+
+        p:SetAttribute("Score", "nine")
+        assert(p:GetAttribute("Score") == "nine")
+        assert(p:FindFirstChild("$AttributeScore") == nil)
+
+        p:SetAttribute("GridPos", false)
+        assert(p:GetAttribute("GridPos") == false)
+        assert(p:FindFirstChild("$AttributeGridPos") == nil)
+
+        p:SetAttribute("Team", "Red")
+        assert(p:GetAttribute("Team") == "Red")
+        assert(p:FindFirstChild("$AttributeTeam") == nil)
+
+        p:SetAttribute("Score", 42)
+        local score2 = p:FindFirstChild("$AttributeScore")
+        assert(score2 ~= nil and score2.ClassName == "NumberValue" and score2.Value == 42)
+    "#,
+    )
+    .exec()
+    .unwrap();
+
+    let delta = json!({
+        "version": 1,
+        "delta": true,
+        "sequence": 2,
+        "actions": [{
+            "sequence": 2,
+            "kind": "attribute",
+            "id": "part",
+            "attribute_update": {"name": "Score", "known": true, "value": "reset"}
+        }]
+    });
+    super::world::apply_delta_with_lua(&lua, &world, &delta, None).unwrap();
+    lua.load(
+        r#"
+        local p = workspace.Target
+        assert(p:GetAttribute("Score") == "reset")
+        assert(p:FindFirstChild("$AttributeScore") == nil)
+    "#,
+    )
+    .exec()
+    .unwrap();
+}

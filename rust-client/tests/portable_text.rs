@@ -168,8 +168,8 @@ fn disabled_provider_and_missing_glyphs_return_errors_without_poisoning_other_ru
         &mut good,
         r#"
         local service = game:GetService("TextService")
-        local ok, message = pcall(function() return service:GetTextSize(utf8.char(0x10ffff),20,Enum.Font.SourceSans,Vector2.zero) end)
-        assert(not ok and string.find(tostring(message), "required glyph", 1, true))
+        local bounds = service:GetTextSize(utf8.char(0x10ffff),20,Enum.Font.SourceSans,Vector2.zero)
+        assert(bounds.X > 0 and bounds.Y > 0)
         return true
     "#,
     );

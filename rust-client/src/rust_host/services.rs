@@ -1436,13 +1436,27 @@ fn text_service_get_text_size(
         return Ok(MultiValue::from_vec(vec![Value::UserData(vector)]));
     }
     let size = size.min(100_000.0);
-    let font_table: mlua::Table = lua.globals().get("Font")?;
-    let from_enum: mlua::Function = font_table.get("fromEnum")?;
-    let font_value: Value = from_enum.call(args[2].clone())?;
-    let font = values::to_json(lua, &font_value)?;
+    let font_enum = match super::enums::cast_enum_arg(lua, "Font", Some(&args[2]), 3) {
+        Ok(value) => value,
+        Err(err) => match &args[2] {
+            Value::String(text) => super::enums::enum_item(lua, "Font", &text.to_string_lossy())
+                .and_then(|item| super::enums::enum_item_value(&item))
+                .map_err(|_| err)?,
+            _ => return Err(err),
+        },
+    };
+    let &(name, weight, style) = usize::try_from(font_enum)
+        .ok()
+        .and_then(|index| super::misc_values::LEGACY_FONTS.get(index))
+        .ok_or_else(|| {
+            mlua::Error::RuntimeError(
+                "Enum.Font.Unknown can't be passed to TextService:GetTextSize".into(),
+            )
+        })?;
     let request = json!({
         "request_id":1,"kind":"bounds","text":text.as_ref(),"size":size,
-        "width":wrap_width,"font":font.get("$font").cloned().ok_or_else(|| mlua::Error::RuntimeError("invalid font descriptor".into()))?
+        "width":wrap_width,
+        "font":{"family":format!("rbxasset://fonts/families/{name}.json"),"weight":weight,"style":style}
     });
     let raw = serde_json::to_vec(&request).map_err(mlua::Error::external)?;
     let bounds = crate::engine_text_measure::measure(&raw).map_err(mlua::Error::RuntimeError)?;
