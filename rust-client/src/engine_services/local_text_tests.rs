@@ -174,3 +174,49 @@ fn a_family_that_is_not_installed_measures_in_the_default_family() {
     let default = backend.bounds(&request("Hello", 0.0)).unwrap();
     assert_eq!(missing, default);
 }
+
+#[test]
+fn headless_backend_without_content_root_measures_bounds_with_bundled_font() {
+    let fixture = backend();
+    let headless = LocalTextBackend::new("");
+    assert_eq!(
+        headless.bounds(&request("Hello world", 55.0)).unwrap(),
+        fixture.bounds(&request("Hello world", 55.0)).unwrap()
+    );
+    let mut custom = request("Hello", 0.0);
+    custom["font"]["family"] = json!("rbxasset://fonts/families/GothamSSm.json");
+    assert_eq!(
+        headless.bounds(&custom).unwrap(),
+        fixture.bounds(&request("Hello", 0.0)).unwrap()
+    );
+    assert_eq!(headless.bounds(&request("", 0.0)).unwrap(), json!([0, 0]));
+
+    let empty_dir = Temp::new();
+    let missing_assets = LocalTextBackend::new(&empty_dir.0);
+    assert_eq!(
+        missing_assets.bounds(&request("Hello", 0.0)).unwrap(),
+        fixture.bounds(&request("Hello", 0.0)).unwrap()
+    );
+    // Family metadata lookups still fail when local assets are absent.
+    assert!(headless
+        .handle(&TextRequest::Family {
+            request_id: 1,
+            family: "rbxasset://fonts/families/SourceSansPro.json".into(),
+        })
+        .is_err());
+
+    // Corrupt default face file falls back symmetrically to the bundled font.
+    let corrupt_dir = Temp::new();
+    fs::create_dir_all(corrupt_dir.0.join("fonts/families")).unwrap();
+    fs::write(
+        corrupt_dir.0.join("fonts/families/SourceSansPro.json"),
+        r#"{"name":"Source Sans Pro","faces":[{"name":"Regular","weight":400,"style":"normal","assetId":"rbxasset://fonts/SourceSansPro-Regular.ttf"}]}"#,
+    )
+    .unwrap();
+    fs::write(corrupt_dir.0.join("fonts/SourceSansPro-Regular.ttf"), b"not-a-ttf").unwrap();
+    let corrupt_backend = LocalTextBackend::new(&corrupt_dir.0);
+    assert_eq!(
+        corrupt_backend.bounds(&request("Hello", 0.0)).unwrap(),
+        fixture.bounds(&request("Hello", 0.0)).unwrap()
+    );
+}
