@@ -380,13 +380,14 @@ const INDEX_REFRESH_SECONDS: f64 = 1.0;
 #[derive(Default)]
 pub(crate) struct ListenerIndex {
     scanned: bool,
-    /// TouchTransmitter id -> the part it listens on.
-    transmitters: HashMap<Arc<str>, Arc<str>>,
+    /// TouchTransmitter id -> the part (if any) it currently listens on.
+    transmitters: HashMap<Arc<str>, Option<Arc<str>>>,
     created: Vec<String>,
     /// Ids whose touch-relevant fields changed since the items were built.
     changed: bool,
     items: Vec<Item>,
     listener_ids: HashSet<Arc<str>>,
+    ancestor_ids: HashSet<Arc<str>>,
     built_at: Option<f64>,
     pub scans: u64,
     pub builds: u64,
@@ -407,20 +408,38 @@ impl ListenerIndex {
                 }
                 Some("remove" | "destroy") => {
                     if let Some(id) = action["id"].as_str() {
-                        self.changed |=
-                            self.transmitters.contains_key(id) || self.listener_ids.contains(id);
+                        self.changed |= self.transmitters.contains_key(id)
+                            || self.listener_ids.contains(id)
+                            || self.ancestor_ids.contains(id);
                     }
                 }
                 _ => {
                     let Some(id) = action["id"].as_str() else { continue };
-                    if !(self.transmitters.contains_key(id) || self.listener_ids.contains(id)) {
+                    let is_tracked =
+                        self.transmitters.contains_key(id) || self.listener_ids.contains(id);
+                    let is_ancestor = self.ancestor_ids.contains(id);
+                    if !is_tracked && !is_ancestor {
                         continue;
                     }
                     if let Some(fields) = action["fields"].as_object() {
-                        self.changed |= fields.keys().any(|k| {
-                            matches!(k.as_str(), "Parent" | "Anchored" | "CanTouch" | "Size" | "size"
-                                | "Shape" | "shape" | "CFrame" | "ReplicationPV")
-                        });
+                        if is_tracked {
+                            self.changed |= fields.keys().any(|k| {
+                                matches!(
+                                    k.as_str(),
+                                    "Parent"
+                                        | "Anchored"
+                                        | "CanTouch"
+                                        | "Size"
+                                        | "size"
+                                        | "Shape"
+                                        | "shape"
+                                        | "CFrame"
+                                        | "ReplicationPV"
+                                )
+                            });
+                        } else {
+                            self.changed |= fields.contains_key("Parent");
+                        }
                     } else {
                         self.changed = true;
                     }
@@ -430,8 +449,7 @@ impl ListenerIndex {
     }
 
     /// The current listeners. Rebuilt when one was created, changed or
-    /// removed, and at least every INDEX_REFRESH_SECONDS (an ancestor moved
-    /// out of the Workspace sends no row for the listener itself).
+    /// removed, and at least every INDEX_REFRESH_SECONDS.
     pub fn listeners(
         &mut self,
         view: &WorldView,
@@ -439,13 +457,16 @@ impl ListenerIndex {
         now: f64,
     ) -> &[Item] {
         let mut dirty = self.changed;
+        let transmitter_parent = |n: &ReadOnlyNode| match n.parent() {
+            ReadOnlyField::Value(p) => Some(shared_node_id(view, p)),
+            _ => None,
+        };
         if !self.scanned {
             self.transmitters.clear();
             view.for_each_node(|n| {
                 if n.class_name() == "TouchTransmitter" {
-                    if let ReadOnlyField::Value(p) = n.parent() {
-                        self.transmitters.insert(n.shared_id(), shared_node_id(view, p));
-                    }
+                    self.transmitters
+                        .insert(n.shared_id(), transmitter_parent(&n));
                 }
             });
             self.created.clear();
@@ -454,24 +475,43 @@ impl ListenerIndex {
             dirty = true;
         }
         for id in std::mem::take(&mut self.created) {
-            if let Some(n) = view.read_only_node(&id).filter(|n| n.class_name() == "TouchTransmitter") {
-                if let ReadOnlyField::Value(p) = n.parent() {
-                    self.transmitters.insert(n.shared_id(), shared_node_id(view, p));
-                    dirty = true;
-                }
+            if self.listener_ids.contains(id.as_str()) || self.ancestor_ids.contains(id.as_str()) {
+                dirty = true;
+            }
+            if let Some(n) = view
+                .read_only_node(&id)
+                .filter(|n| n.class_name() == "TouchTransmitter")
+            {
+                self.transmitters
+                    .insert(n.shared_id(), transmitter_parent(&n));
+                dirty = true;
             }
         }
         if dirty || self.built_at.is_none_or(|t| !(now - t < INDEX_REFRESH_SECONDS)) {
             // Transmitters that left or moved follow the current world.
-            self.transmitters.retain(|t, _| view.class_name(t) == Some("TouchTransmitter"));
+            self.transmitters
+                .retain(|t, _| view.class_name(t) == Some("TouchTransmitter"));
             for (t, p) in self.transmitters.iter_mut() {
-                if let Some(parent) = view.parent(t) {
-                    if parent != p.as_ref() {
-                        *p = shared_node_id(view, parent);
-                    }
+                let current = view.parent(t);
+                if p.as_deref() != current {
+                    *p = current.map(|parent| shared_node_id(view, parent));
                 }
             }
-            self.listener_ids = self.transmitters.values().cloned().collect();
+            self.listener_ids = self.transmitters.values().flatten().cloned().collect();
+            self.ancestor_ids.clear();
+            for id in &self.listener_ids {
+                let mut cursor = view.parent(id);
+                for _ in 0..256 {
+                    let Some(parent) = cursor else { break };
+                    if view.class_name(parent) == Some("DataModel") {
+                        break;
+                    }
+                    if !self.ancestor_ids.insert(shared_node_id(view, parent)) {
+                        break;
+                    }
+                    cursor = view.parent(parent);
+                }
+            }
             self.items = self
                 .listener_ids
                 .iter()
@@ -479,6 +519,7 @@ impl ListenerIndex {
                 .collect();
             self.items.sort_by(|a, b| a.id.cmp(&b.id));
             self.transmitters.shrink_to(self.transmitters.len() * 2);
+            self.ancestor_ids.shrink_to(self.ancestor_ids.len() * 2);
             self.changed = false;
             self.built_at = Some(now);
             self.builds += 1;
@@ -833,5 +874,133 @@ mod tests {
         let servo = scene.servo(&view, "1:5", [4., 1.2, 2.]).unwrap().unwrap();
         assert_eq!(servo.target, [0., 2., 0.]);
         assert_eq!(servo.max_force, [4000., 4000., 4000.]);
+    }
+
+    #[test]
+    fn non_part_baseparts_default_cantouch_true_and_respect_explicit_false() {
+        let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"ws","class_name":"Workspace","received_creation_complete":true,"properties":{}},
+            {"id":"1:10","class_name":"MeshPart","parent":"ws","received_creation_complete":true,
+             "properties":{"Anchored":true,"Size":{"$vector3":[2,2,2]},
+                "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
+            {"id":"2:10","class_name":"TouchTransmitter","parent":"1:10","properties":{}},
+            {"id":"1:11","class_name":"UnionOperation","parent":"ws","received_creation_complete":true,
+             "properties":{"Anchored":true,"Size":{"$vector3":[2,2,2]},
+                "CFrame":{"$cframe":{"position":[5,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
+            {"id":"2:11","class_name":"TouchTransmitter","parent":"1:11","properties":{}},
+            {"id":"1:12","class_name":"WedgePart","parent":"ws","received_creation_complete":true,
+             "properties":{"Anchored":true,"CanTouch":false,"Size":{"$vector3":[2,2,2]},
+                "CFrame":{"$cframe":{"position":[10,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
+            {"id":"2:12","class_name":"TouchTransmitter","parent":"1:12","properties":{}},
+            {"id":"1:13","class_name":"MeshPart","parent":"ws",
+             "properties":{"Anchored":true,"Size":{"$vector3":[2,2,2]},
+                "CFrame":{"$cframe":{"position":[15,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
+            {"id":"2:13","class_name":"TouchTransmitter","parent":"1:13","properties":{}}
+        ]}))
+        .unwrap();
+        let view = store.view();
+        let parents = HashMap::from([
+            ("MeshPart".into(), "BasePart".into()),
+            ("UnionOperation".into(), "BasePart".into()),
+            ("WedgePart".into(), "BasePart".into()),
+        ]);
+        assert_eq!(field(&view, "1:10", "CanTouch"), Some(json!(true)));
+        assert_eq!(field(&view, "1:11", "CanTouch"), Some(json!(true)));
+        assert_eq!(field(&view, "1:12", "CanTouch"), Some(json!(false)));
+        assert_eq!(field(&view, "1:13", "CanTouch"), None);
+
+        let mut index = ListenerIndex::default();
+        let ids: Vec<_> = index
+            .listeners(&view, &parents, 1.0)
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(ids, ["1:10", "1:11"]);
+
+        let scene = Scene::build(&view, &parents);
+        let mut scene_ids: Vec<_> = scene.listeners.iter().map(|i| i.id.as_str()).collect();
+        scene_ids.sort();
+        assert_eq!(scene_ids, ["1:10", "1:11"]);
+    }
+
+    #[test]
+    fn listener_index_tracks_late_parented_transmitters_and_model_reparenting() {
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"game","class_name":"DataModel","properties":{}},
+            {"id":"ws","class_name":"Workspace","parent":"game","received_creation_complete":true,"properties":{}},
+            {"id":"rs","class_name":"ReplicatedStorage","parent":"game","properties":{}},
+            {"id":"1:5","class_name":"Model","parent":"rs","properties":{}},
+            {"id":"1:6","class_name":"Part","parent":"1:5","received_creation_complete":true,
+             "properties":{"Anchored":true,"Size":{"$vector3":[2,2,2]},
+                "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
+            {"id":"1:7","class_name":"Part","parent":"ws","received_creation_complete":true,
+             "properties":{"Anchored":true,"Size":{"$vector3":[2,2,2]},
+                "CFrame":{"$cframe":{"position":[4,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}}
+        ]}))
+        .unwrap();
+        let parents = HashMap::from([("Part".into(), "BasePart".into())]);
+        let mut index = ListenerIndex::default();
+        // Initial scan at t=1.0: no TouchTransmitters yet.
+        assert!(index.listeners(&store.view(), &parents, 1.0).is_empty());
+
+        // 1. TouchTransmitter created with Parent = null, then later reparented to 1:7.
+        let r1 = vec![json!({"kind":"create","sequence":2,"node":{
+            "id":"2:1","class_name":"TouchTransmitter","properties":{}}})];
+        store
+            .apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":r1}))
+            .unwrap();
+        index.observe(&r1);
+        assert!(index.listeners(&store.view(), &parents, 1.05).is_empty());
+
+        let r2 = vec![json!({"kind":"set","sequence":3,"id":"2:1","fields":{"Parent":{"$ref":"1:7"}}})];
+        store
+            .apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":r2}))
+            .unwrap();
+        index.observe(&r2);
+        let ids: Vec<_> = index
+            .listeners(&store.view(), &parents, 1.10)
+            .iter()
+            .map(|i| i.id.clone())
+            .collect();
+        assert_eq!(ids, ["1:7"]);
+
+        // 2. TouchTransmitter inside Model in ReplicatedStorage -> Model reparented into Workspace.
+        let r3 = vec![json!({"kind":"create","sequence":4,"node":{
+            "id":"2:2","class_name":"TouchTransmitter","parent":"1:6","properties":{}}})];
+        store
+            .apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":r3}))
+            .unwrap();
+        index.observe(&r3);
+        let ids: Vec<_> = index
+            .listeners(&store.view(), &parents, 1.15)
+            .iter()
+            .map(|i| i.id.clone())
+            .collect();
+        assert_eq!(ids, ["1:7"]);
+
+        let r4 = vec![json!({"kind":"set","sequence":5,"id":"1:5","fields":{"Parent":{"$ref":"ws"}}})];
+        store
+            .apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":r4}))
+            .unwrap();
+        index.observe(&r4);
+        let ids: Vec<_> = index
+            .listeners(&store.view(), &parents, 1.20)
+            .iter()
+            .map(|i| i.id.clone())
+            .collect();
+        assert_eq!(ids, ["1:6", "1:7"]);
+
+        // 3. Model reparented back out of Workspace -> disappears immediately before 1s refresh.
+        let r5 = vec![json!({"kind":"set","sequence":6,"id":"1:5","fields":{"Parent":{"$ref":"rs"}}})];
+        store
+            .apply_delta(&json!({"version":1,"delta":true,"sequence":6,"actions":r5}))
+            .unwrap();
+        index.observe(&r5);
+        let ids: Vec<_> = index
+            .listeners(&store.view(), &parents, 1.25)
+            .iter()
+            .map(|i| i.id.clone())
+            .collect();
+        assert_eq!(ids, ["1:7"]);
     }
 }
