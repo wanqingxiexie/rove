@@ -13,7 +13,15 @@ use std::{
     path::Path,
 };
 const MAX_CODE: usize = crate::bytecode_format::MAX_BYTES;
-const MAX_CATALOG: usize = 16 * 1024 * 1024;
+// Initial snapshots are validated against 16 MiB by runtime_sources and lifecycle
+// (and 8 MiB overall by Vm::new); live delta updates bypass the initial snapshot cap
+// and store bytecode zstd-compressed in world::CatalogEntry, allowing up to 64 MiB
+// of cumulative uncompressed catalog accounting while keeping any single delta JSON
+// comfortably under World::apply_delta_in_place's 32 MiB json_fits bound.
+const MAX_INITIAL_CATALOG: usize = 16 * 1024 * 1024;
+const MAX_CATALOG: usize = 64 * 1024 * 1024;
+const MAX_DELTA_JSON: usize = 24 * 1024 * 1024;
+const BLOCKED_RESERVE: usize = 16384 * 64;
 
 struct ByteCount(usize);
 
@@ -39,11 +47,18 @@ fn json_byte_len(v: &Value) -> usize {
     counter.0
 }
 
+/// Compute `(stored_size, raw_json_size)` in a single JSON serialization pass:
+/// the VM keeps bytecode as raw bytes, so its hex text counts half toward stored size.
+fn entry_sizes(v: &Value) -> (usize, usize) {
+    let raw_json = json_byte_len(v);
+    let hex = v.get("bytecode_hex").and_then(Value::as_str).map_or(0, str::len);
+    (raw_json.saturating_sub(hex / 2), raw_json)
+}
+
 /// Bytes an entry occupies once admitted: the VM keeps bytecode as raw bytes,
 /// so its hex text counts half.
 pub(crate) fn stored_len(v: &Value) -> usize {
-    let hex = v.get("bytecode_hex").and_then(Value::as_str).map_or(0, str::len);
-    json_byte_len(v).saturating_sub(hex / 2)
+    entry_sizes(v).0
 }
 
 struct HashWriter(Sha256);
@@ -300,13 +315,20 @@ impl Catalog {
         }
         let mut upsert = Map::new();
         let mut removed = Vec::new();
+        // Reserve wrapper overhead for `{"$catalog_delta":true,"upsert":{},"remove":[]}`
+        // plus exact removed-id JSON bytes and worst-case remaining blocked-entry JSON bytes
+        // (`59` bytes value + up to `256` bytes id + `5` bytes punctuation = `320` bytes/entry).
+        let mut delta_json_bytes = 64usize;
+        let mut remaining = ids.len();
         for id in ids {
+            remaining -= 1;
             let node = view
                 .lookup_node(&id)
                 .filter(|n| matches!(n.class_name(), "Script" | "LocalScript" | "ModuleScript"));
             let Some(node) = node else {
                 if let Some(k) = self.kept.remove(&id) {
                     self.bytes -= k.size;
+                    delta_json_bytes += id.len() + 3;
                     removed.push(Value::String(id));
                 }
                 continue;
@@ -330,12 +352,20 @@ impl Catalog {
             entry["class_name"] = json!(node.class_name());
             let old = self.kept.remove(&id).map_or(0, |k| k.size);
             self.bytes -= old;
-            let mut size = stored_len(&entry);
-            if self.bytes + size > MAX_CATALOG - 16384 * 64 {
+            let (mut size, raw_json) = entry_sizes(&entry);
+            let mut entry_json = raw_json + id.len() + 6;
+            let limit = if initial { MAX_INITIAL_CATALOG } else { MAX_CATALOG };
+            let delta_reserve = remaining.saturating_mul(320);
+            if self.bytes + size > limit - BLOCKED_RESERVE
+                || (!initial && delta_json_bytes + entry_json + delta_reserve > MAX_DELTA_JSON)
+            {
                 entry = json!({"reason":"catalog_size_limit","class_name":node.class_name()});
-                size = stored_len(&entry);
+                let (blocked_size, blocked_json) = entry_sizes(&entry);
+                size = blocked_size;
+                entry_json = blocked_json + id.len() + 6;
             }
             self.bytes += size;
+            delta_json_bytes += entry_json;
             let reason = entry["reason"].as_str().map(str::to_owned);
             self.kept.insert(id.clone(), Kept { digest, size, reason });
             upsert.insert(id, entry);
@@ -526,5 +556,80 @@ mod integration_tests {
             .unwrap();
         crate::runtime_owner::successful(&result).unwrap();
         assert_eq!(result["values"][0].as_f64(), Some(42.0), "{result}");
+    }
+    #[test]
+    fn delta_catalog_admits_beyond_16_mib_while_initial_stays_within_snapshot_budget() {
+        // Initial snapshot stays bounded under MAX_INITIAL_CATALOG (16 MiB) for startup validation.
+        let chunk = "a".repeat(1024 * 1024);
+        let init_nodes: Vec<_> = (0..16)
+            .map(|i| json!({"id":format!("i{i}"),"class_name":"ModuleScript","name":format!("I{i}"),"properties":{"Source":chunk}}))
+            .collect();
+        let init_store = WorldStore::from_snapshot(&json!({"version":1,"nodes":init_nodes})).unwrap();
+        let mut init_catalog = Catalog::new(Path::new("/nonexistent"), false);
+        init_catalog.update(&view(&init_store), &json!({}), true).unwrap().unwrap();
+        let init_report = init_catalog.report();
+        assert!(init_report["bytes"].as_u64().unwrap() <= MAX_INITIAL_CATALOG as u64);
+        assert!(init_report["blocked"]["catalog_size_limit"].as_u64().unwrap() > 0);
+
+        // Delta updates admit >16 MiB of scripts (Adopt Me exceeds 15 MiB across 4500+ scripts)
+        // and still enforce MAX_CATALOG on excessive totals.
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"nodes":[]})).unwrap();
+        let mut catalog = Catalog::new(Path::new("/nonexistent"), false);
+        catalog.update(&view(&store), &json!({}), true).unwrap();
+        let mut seq = 0u64;
+        for batch in 0..3 {
+            let mut actions = Vec::new();
+            for j in 0..8 {
+                let idx = batch * 8 + j;
+                seq += 1;
+                actions.push(json!({"kind":"create","sequence":seq,"node":{
+                    "id":format!("d{idx}"),"class_name":"ModuleScript","name":format!("D{idx}"),"properties":{"Source":chunk}
+                }}));
+            }
+            let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":actions});
+            store.apply_delta(&delta).unwrap();
+            catalog.update(&view(&store), &delta, false).unwrap().unwrap();
+        }
+        let report = catalog.report();
+        assert_eq!(report["admitted"], 24);
+        assert_eq!(report["blocked"], json!({}));
+        assert!(report["bytes"].as_u64().unwrap() > MAX_INITIAL_CATALOG as u64);
+
+        // A single oversized delta stays strictly under MAX_DELTA_JSON (safe for
+        // World::apply_delta_in_place's 32 MiB json_fits bound), and cumulative
+        // batches still enforce MAX_CATALOG.
+        let mut actions = Vec::new();
+        for idx in 24..56 {
+            seq += 1;
+            actions.push(json!({"kind":"create","sequence":seq,"node":{
+                "id":format!("d{idx}"),"class_name":"ModuleScript","name":format!("D{idx}"),"properties":{"Source":chunk}
+            }}));
+        }
+        let single_big = json!({"version":1,"delta":true,"sequence":seq,"actions":actions});
+        store.apply_delta(&single_big).unwrap();
+        let out = catalog.update(&view(&store), &single_big, false).unwrap().unwrap();
+        assert!(json_byte_len(&out) <= MAX_DELTA_JSON);
+        let mid_report = catalog.report();
+        assert!(mid_report["blocked"]["catalog_size_limit"].as_u64().unwrap() > 0);
+
+        // Additional incremental batches still admit up to MAX_CATALOG - BLOCKED_RESERVE
+        // and block once cumulative bytes reach MAX_CATALOG.
+        for batch in 0..3 {
+            let mut more = Vec::new();
+            for j in 0..8 {
+                let idx = 100 + batch * 8 + j;
+                seq += 1;
+                more.push(json!({"kind":"create","sequence":seq,"node":{
+                    "id":format!("d{idx}"),"class_name":"ModuleScript","name":format!("D{idx}"),"properties":{"Source":chunk}
+                }}));
+            }
+            let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":more});
+            store.apply_delta(&delta).unwrap();
+            let out = catalog.update(&view(&store), &delta, false).unwrap().unwrap();
+            assert!(json_byte_len(&out) <= MAX_DELTA_JSON);
+        }
+        let overflow_report = catalog.report();
+        assert!(overflow_report["bytes"].as_u64().unwrap() <= MAX_CATALOG as u64);
+        assert!(overflow_report["admitted"].as_u64().unwrap() >= 60);
     }
 }

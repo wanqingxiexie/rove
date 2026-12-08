@@ -36,16 +36,43 @@ fn name(value: &Value) -> mlua::Result<String> {
     }
     Ok(s.to_str()?.to_string())
 }
-pub(crate) fn override_name(ctx: &WorldRef, id: &str, material: i64) -> mlua::Result<String> {
+fn allows_omitted_override(ctx: &WorldRef, id: &str, received_part: bool) -> bool {
+    let (server_owned, complete) = {
+        let w = ctx.borrow();
+        (
+            w.nodes.server_owned(id),
+            w.snapshot["initial_replication_complete"] == true,
+        )
+    };
+    match server_owned {
+        Some(false) => !received_part,
+        Some(true) => complete || world::received_creation_complete(ctx, id),
+        None => false,
+    }
+}
+fn read_override_name(
+    ctx: &WorldRef,
+    id: &str,
+    material: i64,
+    received_part: bool,
+) -> mlua::Result<String> {
     receiver(ctx, id)?;
     let key = fields::override_field(material)
         .ok_or_else(|| error("base material overrides are unavailable for this material"))?;
     match world::get_property(ctx, id, key) {
         Ok(Json::String(name)) => Ok(name),
         Ok(_) => Err(error("received material override name must be a string")),
-        Err(_) if ctx.borrow().nodes.get(id).is_some_and(|n| !n.server_owned) => Ok(String::new()),
+        Err(e)
+            if allows_omitted_override(ctx, id, received_part)
+                && e.to_string().contains("unavailable in snapshot") =>
+        {
+            Ok(String::new())
+        }
         Err(e) => Err(e),
     }
+}
+pub(crate) fn override_name(ctx: &WorldRef, id: &str, material: i64) -> mlua::Result<String> {
+    read_override_name(ctx, id, material, false)
 }
 fn descendant(ctx: &WorldRef, id: &str, service: &str) -> mlua::Result<bool> {
     let w = ctx.borrow();
@@ -281,17 +308,7 @@ fn catalog_physical(
     if fields::override_field(material).is_none() {
         return Ok(None);
     }
-    let base = if received {
-        // A locally synthesized service does not establish the server's empty
-        // override. An explicit method write or received field does.
-        let key = fields::override_field(material).unwrap();
-        world::get_property(ctx, &service, key)?
-            .as_str()
-            .ok_or_else(|| error("received material override name must be a string"))?
-            .to_owned()
-    } else {
-        override_name(ctx, &service, material)?
-    };
+    let base = read_override_name(ctx, &service, material, received)?;
     if base.is_empty() {
         return Ok(None);
     }
@@ -453,6 +470,68 @@ mod tests {
         )
         .is_err());
         assert!(ctx.borrow().effects.get("mutations").is_none());
+    }
+    #[test]
+    fn omitted_override_defaults_only_when_service_is_local_or_received_complete() {
+        let incomplete = Rc::new(RefCell::new(
+            world::World::from_snapshot(
+                &json!({"version":1,"sequence":0,"services":{"MaterialService":"service"},"nodes":[
+                    {"id":"service","class_name":"MaterialService","name":"MaterialService"}
+                ]}),
+                None,
+            )
+            .unwrap(),
+        ));
+        assert!(received_physical(&incomplete, 256, "").is_err());
+        assert!(override_name(&incomplete, "service", 256).is_err());
+
+        let complete_node = Rc::new(RefCell::new(
+            world::World::from_snapshot(
+                &json!({"version":1,"sequence":0,"services":{"MaterialService":"service"},"nodes":[
+                    {"id":"service","class_name":"MaterialService","name":"MaterialService","received_creation_complete":true}
+                ]}),
+                None,
+            )
+            .unwrap(),
+        ));
+        assert_eq!(received_physical(&complete_node, 256, "").unwrap(), None);
+        assert_eq!(override_name(&complete_node, "service", 256).unwrap(), "");
+
+        let complete_world = Rc::new(RefCell::new(
+            world::World::from_snapshot(
+                &json!({"version":1,"sequence":0,"initial_replication_complete":true,"services":{"MaterialService":"service"},"nodes":[
+                    {"id":"service","class_name":"MaterialService","name":"MaterialService"}
+                ]}),
+                None,
+            )
+            .unwrap(),
+        ));
+        assert_eq!(received_physical(&complete_world, 256, "").unwrap(), None);
+        assert_eq!(override_name(&complete_world, "service", 256).unwrap(), "");
+
+        let synthesized = Rc::new(RefCell::new(
+            world::World::from_snapshot(
+                &json!({"version":1,"sequence":0,"initial_replication_complete":true,"services":{"MaterialService":"service"},"nodes":[
+                    {"id":"service","class_name":"MaterialService","name":"MaterialService","server_owned":false}
+                ]}),
+                None,
+            )
+            .unwrap(),
+        ));
+        assert!(received_physical(&synthesized, 256, "").is_err());
+        assert_eq!(override_name(&synthesized, "service", 256).unwrap(), "");
+
+        let non_string = Rc::new(RefCell::new(
+            world::World::from_snapshot(
+                &json!({"version":1,"sequence":0,"initial_replication_complete":true,"services":{"MaterialService":"service"},"nodes":[
+                    {"id":"service","class_name":"MaterialService","name":"MaterialService","received_creation_complete":true,"properties":{"PlasticName":42}}
+                ]}),
+                None,
+            )
+            .unwrap(),
+        ));
+        assert!(received_physical(&non_string, 256, "").is_err());
+        assert!(override_name(&non_string, "service", 256).is_err());
     }
 }
 

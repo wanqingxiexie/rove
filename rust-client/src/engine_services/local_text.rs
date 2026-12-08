@@ -1,7 +1,9 @@
 //! Offline font lookup and portable Rust text shaping.
 //!
 //! Only requested faces under the local content root are opened. Font bytes
-//! and the number of retained faces are bounded; missing assets remain errors.
+//! and the number of retained faces are bounded; family metadata lookups still
+//! require local assets, while bounds measurement falls back to a bundled font
+//! when no installed face is available.
 
 use crate::engine_services::{
     decode_font_family, select_font_face, validate_font_bytes, FontFace, TextRequest,
@@ -101,7 +103,12 @@ pub struct LocalTextBackend {
     /// Faces measured when the requested one lacks a glyph, each loaded on first need
     /// (`Some(None)` once a load failed).
     fallbacks: Mutex<Vec<(&'static str, Option<Option<Font>>)>>,
+    bundled: Mutex<Option<LoadedFont>>,
 }
+
+/// Bundled fallback face used when no local Roblox content directory is installed
+/// (e.g. headless Linux without ROBLOX_CONTENT_DIR).
+const BUNDLED_FONT: &[u8] = include_bytes!("../../../tests/fixtures/fonts/NotoSans-Regular.ttf");
 
 /// Installed faces covering what Roblox's default faces lack: Latin, Greek and
 /// Cyrillic extras, the scripts Roblox ships Noto faces for, then emoji.
@@ -182,7 +189,99 @@ impl LocalTextBackend {
             content_root: content_root.into(),
             fonts: Mutex::new(FontCache::default()),
             fallbacks: Mutex::new(FALLBACK_FONTS.iter().map(|file| (*file, None)).collect()),
+            bundled: Mutex::new(None),
         }
+    }
+
+    fn bundled_font(&self) -> Result<LoadedFont, String> {
+        let mut guard = self.bundled.lock().map_err(|_| "Font cache unavailable")?;
+        if let Some(loaded) = guard.as_ref() {
+            return Ok(loaded.clone());
+        }
+        let font = Font::new(BUNDLED_FONT, 0)
+            .ok_or_else(|| "Font shaping engine could not open this font".to_owned())?;
+        let loaded = LoadedFont {
+            font,
+            bytes: BUNDLED_FONT.len(),
+        };
+        *guard = Some(loaded.clone());
+        Ok(loaded)
+    }
+
+    fn try_load_budgeted(
+        &self,
+        path: PathBuf,
+        loaded_fonts: &mut HashMap<PathBuf, Option<LoadedFont>>,
+        font_bytes: &mut usize,
+    ) -> Result<Option<LoadedFont>, String> {
+        if let Some(cached) = loaded_fonts.get(&path) {
+            return Ok(cached.clone());
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            loaded_fonts.insert(path, None);
+            return Ok(None);
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FONT_BYTES as u64 {
+            loaded_fonts.insert(path, None);
+            return Ok(None);
+        }
+        // Reject the next file before reading it if this request
+        // already retains too much font data across its rich runs.
+        if meta.len() > MAX_REQUEST_FONT_BYTES.saturating_sub(*font_bytes) as u64 {
+            return Err("Text measurement font data limit exceeded".into());
+        }
+        let Ok(loaded) = self.load_font(&path) else {
+            loaded_fonts.insert(path, None);
+            return Ok(None);
+        };
+        if loaded.bytes > MAX_REQUEST_FONT_BYTES.saturating_sub(*font_bytes) {
+            return Err("Text measurement font data limit exceeded".into());
+        }
+        *font_bytes += loaded.bytes;
+        loaded_fonts.insert(path, Some(loaded.clone()));
+        Ok(Some(loaded))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_run_font(
+        &self,
+        family: &str,
+        weight: u16,
+        italic: bool,
+        families: &mut HashMap<String, Option<(String, Vec<FontFace>, PathBuf)>>,
+        loaded_fonts: &mut HashMap<PathBuf, Option<LoadedFont>>,
+        font_bytes: &mut usize,
+        bundled_counted: &mut bool,
+    ) -> Result<LoadedFont, String> {
+        let candidates: [&str; 2] = [family, DEFAULT_FAMILY];
+        for (idx, candidate) in candidates.into_iter().enumerate() {
+            if idx == 1 && candidate == family {
+                break;
+            }
+            if !families.contains_key(candidate) {
+                families.insert(candidate.to_owned(), self.family_data(candidate).ok());
+            }
+            let path = families
+                .get(candidate)
+                .and_then(Option::as_ref)
+                .and_then(|(name, faces, _)| {
+                    self.installed_face_path(name, faces, weight, italic).ok()
+                });
+            if let Some(path) = path {
+                if let Some(loaded) = self.try_load_budgeted(path, loaded_fonts, font_bytes)? {
+                    return Ok(loaded);
+                }
+            }
+        }
+        let loaded = self.bundled_font()?;
+        if !*bundled_counted {
+            if loaded.bytes > MAX_REQUEST_FONT_BYTES.saturating_sub(*font_bytes) {
+                return Err("Text measurement font data limit exceeded".into());
+            }
+            *font_bytes += loaded.bytes;
+            *bundled_counted = true;
+        }
+        Ok(loaded)
     }
 
     fn checked_local_path(&self, suffix: &str) -> Result<PathBuf, String> {
@@ -279,13 +378,6 @@ impl LocalTextBackend {
         for face in ranked {
             if let Ok(path) = self.font_path(family_name, face) {
                 return Ok(path);
-            }
-        }
-        if family_name != "Source Sans Pro" {
-            if let Ok((name, fallback, _)) =
-                self.family_data("rbxasset://fonts/families/SourceSansPro.json")
-            {
-                return self.installed_face_path(&name, &fallback, weight, italic);
             }
         }
         Err("Installed Roblox font face is unavailable".into())
@@ -606,8 +698,9 @@ impl LocalTextBackend {
         let mut text = String::new();
         let mut runs: Vec<Run> = Vec::new();
         let mut families = HashMap::new();
-        let mut loaded_fonts: HashMap<PathBuf, LoadedFont> = HashMap::new();
+        let mut loaded_fonts: HashMap<PathBuf, Option<LoadedFont>> = HashMap::new();
         let mut font_bytes = 0usize;
+        let mut bundled_counted = false;
         let mut variants = std::collections::HashSet::new();
         let mut previous_cr = false;
         for value in values {
@@ -683,41 +776,15 @@ impl LocalTextBackend {
             if variants.len() > MAX_VARIANTS {
                 return Err("Text measurement font variant limit exceeded".into());
             }
-            if !families.contains_key(family) {
-                // Roblox never fails a measurement over a font it can't load: it
-                // measures in its default face (Pls Donate's families aren't installed).
-                let data = self
-                    .family_data(family)
-                    .or_else(|_| self.family_data(DEFAULT_FAMILY))?;
-                families.insert(family.to_owned(), data);
-            }
-            let (family_name, faces, _) = &families[family];
-            let path = match self.installed_face_path(family_name, faces, weight, italic) {
-                Ok(path) if self.load_font(&path).is_ok() => path,
-                _ => {
-                    let (name, faces, _) = self.family_data(DEFAULT_FAMILY)?;
-                    self.installed_face_path(&name, &faces, weight, italic)?
-                }
-            };
-            let loaded = if let Some(loaded) = loaded_fonts.get(&path) {
-                loaded.clone()
-            } else {
-                // Reject the next file before reading it if this request
-                // already retains too much font data across its rich runs.
-                let size = fs::metadata(&path)
-                    .map_err(|_| "Font asset unavailable")?
-                    .len();
-                if size > MAX_REQUEST_FONT_BYTES.saturating_sub(font_bytes) as u64 {
-                    return Err("Text measurement font data limit exceeded".into());
-                }
-                let loaded = self.load_font(&path)?;
-                font_bytes += loaded.bytes;
-                if font_bytes > MAX_REQUEST_FONT_BYTES {
-                    return Err("Text measurement font data limit exceeded".into());
-                }
-                loaded_fonts.insert(path, loaded.clone());
-                loaded
-            };
+            let loaded = self.resolve_run_font(
+                family,
+                weight,
+                italic,
+                &mut families,
+                &mut loaded_fonts,
+                &mut font_bytes,
+                &mut bundled_counted,
+            )?;
             let start = text.len();
             text.push_str(&content);
             let end = text.len();
