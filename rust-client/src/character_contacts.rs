@@ -8,7 +8,10 @@
 //! and the received relative pose for WeldConstraints. Motor6D.Transform
 //! (animation) is not replicated and is left out: limbs are in their rest pose.
 use crate::owned_part_scene::{self as scene, PosedPrimitive};
-use rove_client_core::{physics::received_rotation, world::WorldView};
+use rove_client_core::{
+    physics::received_rotation,
+    world::{ReadOnlyNode, WorldView},
+};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -55,21 +58,41 @@ fn parse_frame(value: &Value) -> Option<Frame> {
     Some((position, received_rotation(frame)?))
 }
 
-fn received_frame(view: &WorldView, id: &str) -> Option<Frame> {
-    ["CFrame", "ReplicationPV"]
-        .into_iter()
-        .find_map(|key| parse_frame(&view.get_property(id, key)?))
-}
+const IDENTITY_FRAME: Frame = ([0., 0., 0.], [1., 0., 0., 0., 1., 0., 0., 0., 1.]);
 
-/// The newest receipt that set the part's pose.
-fn pose_revision(view: &WorldView, id: &str) -> Option<u64> {
-    let node = view.read_only_node(id)?;
+fn node_pose_revisions(node: &ReadOnlyNode) -> (u64, u64) {
     let revision = |key| {
         node.metadata_field("property_revisions", key)
             .and_then(|v| v.as_u64())
             .unwrap_or(0)
     };
-    Some(revision("CFrame").max(revision("ReplicationPV")))
+    (revision("CFrame"), revision("ReplicationPV"))
+}
+
+fn received_frame(view: &WorldView, id: &str) -> Option<Frame> {
+    let node = view.read_only_node(id)?;
+    let (cframe_rev, pv_rev) = node_pose_revisions(&node);
+    let keys = if cframe_rev > pv_rev {
+        ["CFrame", "ReplicationPV"]
+    } else {
+        ["ReplicationPV", "CFrame"]
+    };
+    keys.into_iter()
+        .find_map(|key| parse_frame(&node.property(key)?))
+}
+
+/// The newest receipt that set the part's pose.
+fn pose_revision(view: &WorldView, id: &str) -> Option<u64> {
+    let node = view.read_only_node(id)?;
+    let (cframe_rev, pv_rev) = node_pose_revisions(&node);
+    Some(cframe_rev.max(pv_rev))
+}
+
+fn joint_frame(node: &ReadOnlyNode, key: &str) -> Option<Frame> {
+    match node.property(key) {
+        Some(v) => parse_frame(&v),
+        None => Some(IDENTITY_FRAME),
+    }
 }
 
 /// Farthest a limb posed from received poses may sit from the root.
@@ -123,9 +146,8 @@ pub(crate) fn character_parts(
                 if node.property("Enabled") == Some(json!(false)) || p0 == p1 {
                     // A disabled joint does not hold its parts together.
                 } else if isa(class, "JointInstance", parents) {
-                    let c0 = node.property("C0").and_then(|v| parse_frame(&v));
-                    let c1 = node.property("C1").and_then(|v| parse_frame(&v));
-                    if let (Some(c0), Some(c1)) = (c0, c1) {
+                    if let (Some(c0), Some(c1)) = (joint_frame(&node, "C0"), joint_frame(&node, "C1"))
+                    {
                         edges.push((p0, p1, mul(&c0, &inverse(&c1))));
                     }
                 } else if class == "WeldConstraint" {
@@ -350,5 +372,65 @@ mod tests {
         // The WeldConstraint keeps its received offset (3 down from 1:4).
         let welded = parts[2].pose.position;
         assert!((welded[1] - 0.).abs() < 1e-9 && (welded[0] - 10.).abs() < 1e-9);
+    }
+
+    #[test]
+    fn received_frame_uses_newer_property_revision_and_joints_default_identity_cframes() {
+        let mut store = created(json!([
+            {"id":"1:1","class_name":"Workspace","properties":{}},
+            {"id":"1:2","class_name":"Model","parent":"1:1","properties":{}},
+            {"id":"1:3","class_name":"Part","parent":"1:2","received_creation_complete":true,
+             "properties":{"Size":{"$vector3":[2,2,1]},"CFrame":cf([0,3,0])}},
+            {"id":"1:4","class_name":"MeshPart","parent":"1:2",
+             "properties":{"Size":{"$vector3":[1,1,1]},"CFrame":cf([0,5,0])}},
+            // Omitted C0 and C1 -> both default to identity, so 1:4 sits at root_pose.
+            {"id":"1:5","class_name":"Motor6D","parent":"1:4",
+             "properties":{"Part0":{"$ref":"1:3"},"Part1":{"$ref":"1:4"}}},
+            // Omitted C1 only, valid C0 = (0, 2, 0).
+            {"id":"1:6","class_name":"MeshPart","parent":"1:2",
+             "properties":{"Size":{"$vector3":[1,1,1]},"CFrame":cf([0,0,0])}},
+            {"id":"1:7","class_name":"Weld","parent":"1:6",
+             "properties":{"Part0":{"$ref":"1:3"},"Part1":{"$ref":"1:6"},"C0":cf([0,2,0])}},
+            // Malformed C0 must still reject the joint edge.
+            {"id":"1:8","class_name":"MeshPart","parent":"1:2",
+             "properties":{"Size":{"$vector3":[1,1,1]},"CFrame":cf([0,99,0])}},
+            {"id":"1:9","class_name":"Weld","parent":"1:8",
+             "properties":{"Part0":{"$ref":"1:3"},"Part1":{"$ref":"1:8"},"C0":"not_a_cframe"}},
+            // WeldConstraint limb: initially CFrame=[0,4,0], later ReplicationPV=[0,6,0] at higher rev.
+            {"id":"1:10","class_name":"MeshPart","parent":"1:2",
+             "properties":{"Size":{"$vector3":[1,1,1]},"CFrame":cf([0,4,0])}},
+            {"id":"1:11","class_name":"WeldConstraint","parent":"1:10",
+             "properties":{"Part0":{"$ref":"1:3"},"Part1":{"$ref":"1:10"}}}
+        ]));
+        store
+            .apply_delta(&json!({"version":1,"delta":true,"sequence":50,"actions":[
+                {"kind":"set","sequence":50,"id":"1:10","fields":{"ReplicationPV":cf([0,6,0])}}
+            ]}))
+            .unwrap();
+        let parents = HashMap::from([
+            ("Part".into(), "BasePart".into()),
+            ("MeshPart".into(), "BasePart".into()),
+            ("Motor6D".into(), "JointInstance".into()),
+            ("Weld".into(), "JointInstance".into()),
+        ]);
+        let id_rot = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+        let parts = character_parts(&store.view(), &parents, "1:2", "1:3", ([10., 20., 0.], id_rot));
+        let by_id: HashMap<_, _> = parts.iter().map(|p| (p.id.as_str(), p.pose.position)).collect();
+        assert!(!by_id.contains_key("1:8"), "malformed C0 joint must not attach 1:8");
+        assert_eq!(by_id.get("1:4").copied(), Some([10., 20., 0.]));
+        assert_eq!(by_id.get("1:6").copied(), Some([10., 22., 0.]));
+        // 1:10's ReplicationPV (y=6) is newer than CFrame (y=4), so offset from root (y=3) is +3.
+        assert_eq!(by_id.get("1:10").copied(), Some([10., 23., 0.]));
+
+        // Now set CFrame at an even newer sequence (60) -> CFrame supersedes ReplicationPV.
+        store
+            .apply_delta(&json!({"version":1,"delta":true,"sequence":60,"actions":[
+                {"kind":"set","sequence":60,"id":"1:10","fields":{"CFrame":cf([0,1,0])}}
+            ]}))
+            .unwrap();
+        let parts = character_parts(&store.view(), &parents, "1:2", "1:3", ([10., 20., 0.], id_rot));
+        let by_id: HashMap<_, _> = parts.iter().map(|p| (p.id.as_str(), p.pose.position)).collect();
+        // 1:10's CFrame (y=1) is newer than ReplicationPV (y=6), so offset from root (y=3) is -2.
+        assert_eq!(by_id.get("1:10").copied(), Some([10., 18., 0.]));
     }
 }

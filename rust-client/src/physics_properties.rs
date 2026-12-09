@@ -26,6 +26,26 @@ pub fn constructor_known(view: &WorldView, id: &str) -> bool {
     node.class_name() == "Workspace"
 }
 
+fn is_basepart_class(class: &str) -> bool {
+    matches!(
+        class,
+        "CornerWedgePart"
+            | "FlagStand"
+            | "IntersectOperation"
+            | "MeshPart"
+            | "NegateOperation"
+            | "Part"
+            | "PartOperation"
+            | "Seat"
+            | "SkateboardPlatform"
+            | "SpawnLocation"
+            | "TrussPart"
+            | "UnionOperation"
+            | "VehicleSeat"
+            | "WedgePart"
+    )
+}
+
 pub fn property(view: &WorldView, id: &str, name: &str) -> Option<Value> {
     if let Some(value) = view.get_property(id, name) {
         return Some(value);
@@ -34,6 +54,7 @@ pub fn property(view: &WorldView, id: &str, name: &str) -> Option<Value> {
         name,
         "Anchored"
             | "CanCollide"
+            | "CanTouch"
             | "Gravity"
             | "WalkSpeed"
             | "HipHeight"
@@ -49,6 +70,7 @@ pub fn property(view: &WorldView, id: &str, name: &str) -> Option<Value> {
         ("Workspace", "Gravity") => return Some(Value::from(196.2)),
         ("Humanoid", "RigType") => return Some(Value::from(0)),
         ("Part", "Shape") => return Some(Value::from(1)),
+        (_, "CanTouch") if is_basepart_class(class) => return Some(Value::Bool(true)),
         _ => {}
     }
     constructors()
@@ -170,6 +192,7 @@ mod tests {
         for id in ["spawn", "wedge", "cwedge", "truss", "mesh", "part"] {
             assert_eq!(property(&view, id, "Anchored"), Some(json!(false)), "{id}");
             assert_eq!(property(&view, id, "CanCollide"), Some(json!(true)), "{id}");
+            assert_eq!(property(&view, id, "CanTouch"), Some(json!(true)), "{id}");
             assert!(vector(property(&view, id, "Size")).is_some(), "{id}");
         }
         assert_eq!(property(&view, "part", "Shape"), Some(json!(1)));
