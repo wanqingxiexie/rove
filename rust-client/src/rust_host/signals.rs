@@ -478,25 +478,6 @@ fn normalize_lua_errors(lua: &Lua, function: Function) -> Result<Function> {
     factory.call(function)
 }
 
-fn normalize_executor_lua_errors(lua: &Lua, function: Function) -> Result<Function> {
-    super::closures::mark_executor_closure(lua, &function)?;
-    let chunk = lua
-        .load(
-            "return function(core) return function(...)\n\
-            local result = table.pack(pcall(core, ...))\n\
-            if not result[1] then error(tostring(result[2]), 2) end\n\
-            return table.unpack(result, 2, result.n)\n\
-        end end",
-        )
-        .into_function()?;
-    super::closures::mark_executor_closure(lua, &chunk)?;
-    let factory: Function = chunk.call(())?;
-    super::closures::mark_executor_closure(lua, &factory)?;
-    let wrapped: Function = factory.call(function)?;
-    super::closures::mark_executor_closure(lua, &wrapped)?;
-    Ok(wrapped)
-}
-
 /// Return a handle for an opaque, world-scoped local event identifier.
 pub fn signal(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> Result<Value> {
     let hub = app_hub(lua)?;
@@ -1547,15 +1528,16 @@ pub fn install(lua: &Lua, _ctx: &WorldRef) -> Result<()> {
     }
     let globals = lua.globals();
     let fire = lua.create_function(|lua, args: MultiValue| firesignal(lua, args))?;
-    globals.set("firesignal", normalize_executor_lua_errors(lua, fire)?)?;
+    super::closures::mark_executor_closure(lua, &fire)?;
+    super::closures::set_cname(lua, &fire, "firesignal")?;
+    globals.set("firesignal", fire)?;
     let connections = lua.create_function(|lua, mut args: MultiValue| {
         let signal = args.pop_front().unwrap_or(Value::Nil);
         getconnections(lua, signal)
     })?;
-    globals.set(
-        "getconnections",
-        normalize_executor_lua_errors(lua, connections)?,
-    )?;
+    super::closures::mark_executor_closure(lua, &connections)?;
+    super::closures::set_cname(lua, &connections, "getconnections")?;
+    globals.set("getconnections", connections)?;
     Ok(())
 }
 

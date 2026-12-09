@@ -288,7 +288,16 @@ fn host_io_closures_are_marked_executor_and_excluded_from_getrenv_and_filtergc()
                 assert(isexecutorclosure(fn_val), "unmarked host I/O closure at index " .. tostring(idx))
                 assert(checkclosure(fn_val), "checkclosure false on host I/O closure at index " .. tostring(idx))
                 assert(isourclosure(fn_val), "isourclosure false on host I/O closure at index " .. tostring(idx))
+                assert(iscclosure(fn_val), "host I/O closure must be C closure at index " .. tostring(idx))
+                assert(not islclosure(fn_val), "host I/O closure must not be L closure at index " .. tostring(idx))
+                assert(not pcall(debug.getupvalues, fn_val), "host I/O closure must reject debug.getupvalues at index " .. tostring(idx))
             end
+            local ok_req, err_req = pcall(request, 123)
+            assert(not ok_req and type(err_req) == "string")
+            local ok_ws, err_ws = pcall(WebSocket.connect, 123)
+            assert(not ok_ws and type(err_ws) == "string")
+            local ok_dec, err_dec = pcall(decompile, {})
+            assert(not ok_dec and type(err_dec) == "string")
 
             local renv = getrenv()
             for _, forbidden in ipairs({
@@ -311,9 +320,18 @@ fn host_io_closures_are_marked_executor_and_excluded_from_getrenv_and_filtergc()
                 assert(renv[forbidden] == nil, "host I/O symbol leaked into getrenv: " .. forbidden)
             end
 
+            assert(debug.info(request, "n") == "request")
+            assert(debug.info(decompile, "n") == "decompile")
+            assert(debug.info(WebSocket.connect, "n") == "connect")
+            assert(rawequal(request, http_request) and rawequal(request, http.request))
+            assert(rawequal(rconsoleinput, consoleinput))
+            assert(rawequal(WebSocket.connect, WebSocket.Connect))
+            assert(rawequal(HttpGet, httpget) and rawequal(HttpGet, http.HttpGet))
+
             local non_executor_functions = filtergc("function")
             for _, candidate in ipairs(non_executor_functions) do
                 assert(not isexecutorclosure(candidate), "filtergc returned an executor closure")
+                assert(debug.info(candidate, "s") ~= "=local-host-io", "inner host-io Lua wrapper leaked")
                 assert(candidate ~= request and candidate ~= decompile and candidate ~= WebSocket.connect)
                 assert(candidate ~= rconsoleinput and candidate ~= queue_on_teleport)
                 assert(candidate ~= clearteleportqueue)

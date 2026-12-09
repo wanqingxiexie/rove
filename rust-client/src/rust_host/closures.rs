@@ -85,6 +85,33 @@ fn read_upvalue(lua: &Lua, function: Function, index: i32) -> mlua::Result<Value
     }
 }
 
+fn resolve_upvalue_target(lua: &Lua, target: Value, api_name: &str) -> mlua::Result<Function> {
+    let function = match target {
+        Value::Function(function) => function,
+        value @ (Value::Integer(_) | Value::Number(_)) => {
+            let level = integer_level(value)?;
+            if level < 0 {
+                return Err(err("stack level must be nonnegative"));
+            }
+            raw_vm_debug::stack_function(lua, level)?
+                .map(|(function, _)| function)
+                .ok_or_else(|| err("stack level out of range"))?
+        }
+        _ => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "{api_name} expects a function or stack level"
+            )))
+        }
+    };
+    // An engine (C) function's upvalues are Rove's own callback state, not
+    // script values: never hand them out (or let them be replaced, which
+    // crashes the next call).
+    if function.info().what == "C" {
+        return Err(err("interpreted Luau function required"));
+    }
+    Ok(function)
+}
+
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     let globals = lua.globals();
 
@@ -177,13 +204,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     globals.set("checkclosure", is_executor_closure.clone())?;
     globals.set("isourclosure", is_executor_closure)?;
 
-    let get_upvalue = lua.create_function(|lua, (function, index): (Function, i32)| {
-        // An engine (C) function's upvalues are Rove's own callback state, not
-        // script values: never hand them out (or let them be replaced, which
-        // crashes the next call), like debug.getupvalue.
-        if function.info().what == "C" {
-            return Err(err("interpreted Luau function required"));
-        }
+    let get_upvalue = lua.create_function(|lua, (target, index): (Value, i32)| {
+        let function = resolve_upvalue_target(lua, target, "getupvalue")?;
         // Luau pushes the requested upvalue as the result; the name pointer
         // is used only to distinguish an absent slot from a nil-valued slot.
         read_upvalue(lua, function, index)
@@ -214,30 +236,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     globals.set("getfuncinfo", get_info.clone())?;
     globals.set("getfunctioninfo", get_info)?;
     let debug_get_upvalue = lua.create_function(|lua, (target, index): (Value, i32)| {
-        let function = match target {
-            Value::Function(function) => function,
-            value @ (Value::Integer(_) | Value::Number(_)) => {
-                let level = integer_level(value)?;
-                if level < 0 {
-                    return Err(err("stack level must be nonnegative"));
-                }
-                raw_vm_debug::stack_function(lua, level)?
-                    .map(|(function, _)| function)
-                    .ok_or_else(|| err("stack level out of range"))?
-            }
-            _ => return Err(err("debug.getupvalue expects a function or stack level")),
-        };
-        if function.info().what == "C" {
-            return Err(err("interpreted Luau function required"));
-        }
+        let function = resolve_upvalue_target(lua, target, "debug.getupvalue")?;
         read_upvalue(lua, function, index)
     })?;
     mark_executor_closure(lua, &debug_get_upvalue)?;
     debug.set("getupvalue", debug_get_upvalue)?;
-    let get_upvalues = lua.create_function(|lua, function: Function| {
-        if function.info().what == "C" {
-            return Err(err("interpreted Luau function required"));
-        }
+    let get_upvalues = lua.create_function(|lua, target: Value| {
+        let function = resolve_upvalue_target(lua, target, "debug.getupvalues")?;
         raw_vm_debug::upvalues(lua, function)
     })?;
     mark_executor_closure(lua, &get_upvalues)?;
@@ -248,14 +253,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     globals.set("getupvals", get_upvalues)?;
     globals.set("getupval", get_upvalue)?;
     let setup_value =
-        lua.create_function(|lua, (function, index, value): (Function, i32, Value)| {
+        lua.create_function(|lua, (target, index, value): (Value, i32, Value)| {
+            let function = resolve_upvalue_target(lua, target, "debug.setupvalue")?;
             if index <= 0 {
                 return Err(err("upvalue indices start at 1"));
-            }
-            // Replacing an engine function's callback upvalue made its next
-            // call dereference null and crash the client.
-            if function.info().what == "C" {
-                return Err(err("interpreted Luau function required"));
             }
             let found = unsafe {
                 lua.exec_raw::<bool>((function, value), |state| {
@@ -318,6 +319,19 @@ pub(super) fn wrap_builtin_checked(lua: &Lua, function: mlua::Function, check: m
 /// Wrap a Luau-written built-in in a plain named C closure.
 pub(super) fn wrap_builtin(lua: &Lua, function: mlua::Function, name: &str) -> mlua::Result<mlua::Function> {
     vm_closures::wrap_builtin(lua, function, name)
+}
+
+/// Mark a Luau closure and wrap it in a named, yield-capable C closure marked
+/// as an executor closure so `iscclosure` and `isexecutorclosure` both hold.
+pub(super) fn wrap_executor_builtin(
+    lua: &Lua,
+    function: mlua::Function,
+    name: &str,
+) -> mlua::Result<mlua::Function> {
+    mark_executor_closure(lua, &function)?;
+    let wrapped = wrap_builtin(lua, function, name)?;
+    mark_executor_closure(lua, &wrapped)?;
+    Ok(wrapped)
 }
 
 #[derive(Clone, Copy)]

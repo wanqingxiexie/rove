@@ -556,6 +556,11 @@ fn saveinstance_and_getobjects_roundtrip_hierarchy_refs_properties_and_options()
             r#"
         assert(rawequal(saveinstance, saveplace))
         assert(isexecutorclosure(saveinstance))
+        assert(iscclosure(saveinstance))
+        assert(not pcall(debug.getupvalues, saveinstance))
+        assert(isexecutorclosure(synsaveinstance))
+        assert(iscclosure(synsaveinstance))
+        assert(not pcall(debug.getupvalues, synsaveinstance))
         assert(isexecutorclosure(GetObjects))
         assert(isexecutorclosure(game.GetObjects))
 
@@ -819,6 +824,8 @@ fn http_post_forwards_post_request_headers_and_isolates_executor_closures() {
             assert(isexecutorclosure(fn_val), "unmarked closure at " .. tostring(idx))
             assert(checkclosure(fn_val), "checkclosure false at " .. tostring(idx))
             assert(isourclosure(fn_val), "isourclosure false at " .. tostring(idx))
+            assert(iscclosure(fn_val), "closure must be C closure at " .. tostring(idx))
+            assert(not pcall(debug.getupvalues, fn_val), "C closure must reject debug.getupvalues at " .. tostring(idx))
         end
 
         local renv = getrenv()
@@ -828,8 +835,13 @@ fn http_post_forwards_post_request_headers_and_isolates_executor_closures() {
         }) do
             assert(renv[sym] == nil, "symbol leaked into getrenv: " .. sym)
         end
+        assert(debug.info(saveinstance, "n") == "saveinstance")
+        assert(debug.info(synsaveinstance, "n") == "synsaveinstance")
+        assert(rawequal(saveinstance, saveplace))
         for _, candidate in ipairs(filtergc("function")) do
             assert(not isexecutorclosure(candidate))
+            local src = debug.info(candidate, "s")
+            assert(src ~= "=saveinstance" and src ~= "=local-host-io", "inner wrapper leaked: " .. tostring(src))
         end
 
         -- Validation checks
@@ -1077,4 +1089,65 @@ fn saveinstance_too_big_with_shared_strings_is_saved_without_them() {
     assert!(error.contains("saveinstance XML output exceeds 96 MiB limit"), "{error}");
     rbx_xml::set_xml_limit(rbx_xml::MAX_XML_BYTES);
     super::super::host_io_bindings::close(&lua);
+}
+
+#[test]
+fn synsaveinstance_internal_helpers_are_marked_and_excluded_from_filtergc() {
+    let lua = Lua::new();
+    let world = Rc::new(RefCell::new(
+        World::from_snapshot(
+            &serde_json::json!({
+                "version": 1,
+                "nodes": [
+                    {"id": "dm", "class_name": "DataModel", "name": "DataModel", "parent": null, "properties": {}},
+                    {"id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "dm", "properties": {}}
+                ]
+            }),
+            None,
+        )
+        .unwrap(),
+    ));
+    super::super::closures::install(&lua).unwrap();
+    let baseline_unmarked: usize = lua
+        .load(
+            r#"
+            local this_chunk = debug.info(1, "f")
+            local count = 0
+            for _, candidate in ipairs(filtergc("function")) do
+                if candidate ~= this_chunk then
+                    count += 1
+                end
+            end
+            return count
+        "#,
+        )
+        .eval()
+        .unwrap();
+    super::install(&lua, &world).unwrap();
+    let after_unmarked: usize = lua
+        .load(
+            r#"
+            local this_chunk = debug.info(1, "f")
+            local count = 0
+            for _, candidate in ipairs(filtergc("function")) do
+                local src = debug.info(candidate, "s")
+                assert(src ~= "=saveinstance" and src ~= "=local-host-io", "inner wrapper leaked: " .. tostring(src))
+                if candidate ~= this_chunk and candidate ~= print and candidate ~= warn then
+                    count += 1
+                end
+            end
+            return count
+        "#,
+        )
+        .eval()
+        .unwrap();
+    // Every closure installed by source_helpers::install except engine globals
+    // `print` and `warn` (including synsaveinstance's internal C helpers
+    // source_text/helper_texts/cache_read/cache_write and getgenv.__iter) must
+    // be marked and excluded from default filtergc("function").
+    assert_eq!(
+        after_unmarked, baseline_unmarked,
+        "source_helpers::install leaked {} unmarked closure(s) into filtergc(\"function\")",
+        after_unmarked.saturating_sub(baseline_unmarked)
+    );
 }

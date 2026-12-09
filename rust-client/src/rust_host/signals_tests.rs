@@ -740,14 +740,15 @@ fn signal_and_replication_globals_are_executor_closures_and_excluded_from_getren
             assert(isexecutorclosure(fn), name .. " must be marked as executor closure")
             assert(checkclosure(fn), name .. " failed checkclosure")
             assert(isourclosure(fn), name .. " failed isourclosure")
+            assert(iscclosure(fn), name .. " must be a C closure")
+            assert(not islclosure(fn), name .. " must not be an L closure")
+            assert(not pcall(debug.getupvalues, fn), name .. " must reject debug.getupvalues")
         end
 
-        -- Inner C closures wrapped by normalize_executor_lua_errors must also be marked.
-        local fire_inner = debug.getupvalue(firesignal, 1)
-        local conn_inner = debug.getupvalue(getconnections, 1)
-        assert(type(fire_inner) == "function" and iscclosure(fire_inner) and isexecutorclosure(fire_inner))
-        assert(type(conn_inner) == "function" and iscclosure(conn_inner) and isexecutorclosure(conn_inner))
-        assert(iscclosure(replicatesignal) and iscclosure(cansignalreplicate))
+        local ok_fire, err_fire = pcall(firesignal, 123)
+        assert(not ok_fire and type(err_fire) == "string")
+        local ok_conn, err_conn = pcall(getconnections, 123)
+        assert(not ok_conn and type(err_conn) == "string")
 
         -- RBXScriptSignal methods remain ordinary engine closures.
         assert(not isexecutorclosure(workspace.Button.Changed.Connect))
@@ -765,7 +766,6 @@ fn signal_and_replication_globals_are_executor_closures_and_excluded_from_getren
         for _, fn in ipairs(non_exec_fns) do
             assert(fn ~= firesignal and fn ~= getconnections)
             assert(fn ~= replicatesignal and fn ~= cansignalreplicate)
-            assert(fn ~= fire_inner and fn ~= conn_inner)
         end
 
         -- cansignalreplicate behavior across live/inherited/missing/corrupt/local/destroyed/non-signal inputs.

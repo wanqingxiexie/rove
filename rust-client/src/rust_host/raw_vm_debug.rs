@@ -347,6 +347,23 @@ fn collect_table_values(table: &Table) -> mlua::Result<Vec<Value>> {
     Ok(out)
 }
 
+fn raw_function_env_matches(
+    lua: &Lua,
+    function: &Function,
+    expected: &Table,
+) -> mlua::Result<bool> {
+    unsafe {
+        lua.exec_raw::<bool>((function.clone(), expected.clone()), |state| {
+            let expected_slot = mlua::ffi::lua_gettop(state);
+            let function_slot = expected_slot - 1;
+            mlua::ffi::lua_getfenv(state, function_slot);
+            let matches = mlua::ffi::lua_rawequal(state, -1, expected_slot);
+            mlua::ffi::lua_settop(state, function_slot - 1);
+            mlua::ffi::lua_pushboolean(state, matches);
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn filter_gc(
     lua: &Lua,
@@ -379,7 +396,8 @@ fn filter_gc(
             let valid = match key.as_str() {
                 "Name" | "Hash" => matches!(value, Value::String(_)),
                 "IgnoreExecutor" => matches!(value, Value::Boolean(_)),
-                "Constants" | "Upvalues" | "Keys" | "Values" | "KeyValuePairs" | "Metatable" => {
+                "Constants" | "Upvalues" | "Keys" | "Values" | "KeyValuePairs" | "Metatable"
+                | "Environment" => {
                     matches!(value, Value::Table(_))
                 }
                 _ => {
@@ -397,39 +415,43 @@ fn filter_gc(
     }
 
     let ignore_executor = match &options {
-        Some(opts) => opts.get::<Option<bool>>("IgnoreExecutor")?.unwrap_or(true),
+        Some(opts) => opts.raw_get::<Option<bool>>("IgnoreExecutor")?.unwrap_or(true),
         None => true,
     };
     let expected_name = match &options {
-        Some(opts) => opts.get::<Option<String>>("Name")?,
+        Some(opts) => opts.raw_get::<Option<String>>("Name")?,
         None => None,
     };
     let expected_hash = match &options {
-        Some(opts) => opts.get::<Option<String>>("Hash")?,
+        Some(opts) => opts.raw_get::<Option<String>>("Hash")?,
+        None => None,
+    };
+    let expected_environment = match &options {
+        Some(opts) => opts.raw_get::<Option<Table>>("Environment")?,
         None => None,
     };
     let constants_table = match &options {
-        Some(opts) => opts.get::<Option<Table>>("Constants")?,
+        Some(opts) => opts.raw_get::<Option<Table>>("Constants")?,
         None => None,
     };
     let upvalues_table = match &options {
-        Some(opts) => opts.get::<Option<Table>>("Upvalues")?,
+        Some(opts) => opts.raw_get::<Option<Table>>("Upvalues")?,
         None => None,
     };
     let keys_table = match &options {
-        Some(opts) => opts.get::<Option<Table>>("Keys")?,
+        Some(opts) => opts.raw_get::<Option<Table>>("Keys")?,
         None => None,
     };
     let values_table = match &options {
-        Some(opts) => opts.get::<Option<Table>>("Values")?,
+        Some(opts) => opts.raw_get::<Option<Table>>("Values")?,
         None => None,
     };
     let pairs_table = match &options {
-        Some(opts) => opts.get::<Option<Table>>("KeyValuePairs")?,
+        Some(opts) => opts.raw_get::<Option<Table>>("KeyValuePairs")?,
         None => None,
     };
     let metatable = match &options {
-        Some(opts) => opts.get::<Option<Table>>("Metatable")?,
+        Some(opts) => opts.raw_get::<Option<Table>>("Metatable")?,
         None => None,
     };
 
@@ -456,7 +478,7 @@ fn filter_gc(
         None
     };
 
-    let all: Table = getgc.call(true)?;
+    let all: Table = getgc.call(kind == "table")?;
     let mut excluded_table_ptrs = std::collections::HashSet::new();
     if kind == "table" {
         if let Some(opts) = &options {
@@ -516,7 +538,14 @@ fn filter_gc(
             {
                 false
             } else {
-                let upvalues_match = if let Some(expected) = &expected_upvalues {
+                let environment_matches = if let Some(expected) = &expected_environment {
+                    raw_function_env_matches(lua, function, expected)?
+                } else {
+                    true
+                };
+                let upvalues_match = if !environment_matches {
+                    false
+                } else if let Some(expected) = &expected_upvalues {
                     let actual: Table = getupvalues.call(function.clone())?;
                     let mut matched = true;
                     for wanted in expected {
@@ -899,6 +928,80 @@ mod vm_inspection_tests {
             end
             local number, marker = imported()
             assert(number == 5 and marker == 'imported marker')
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+
+    #[test]
+    fn filtergc_function_environment_matches_raw_env_without_invoking_metatables() {
+        let lua = Lua::new();
+        super::super::install(&lua).unwrap();
+        lua.load(
+            r#"
+            local hostile_mt = {
+                __eq = function() error("hostile __eq invoked") end,
+                __index = function() error("hostile __index invoked") end,
+            }
+            local env_a = setmetatable({}, hostile_mt)
+            local env_b = setmetatable({}, hostile_mt)
+            local fn_a = setfenv(function() return "a" end, env_a)
+            local fn_b = setfenv(function() return "b" end, env_b)
+            local exec_c = newcclosure(fn_a)
+            _G.__env_keep = { fn_a, fn_b, exec_c }
+
+            local default_hits = filtergc("function", setmetatable({ Environment = env_a }, hostile_mt))
+            local saw_a, saw_b, saw_exec = false, false, false
+            for _, candidate in ipairs(default_hits) do
+                if candidate == fn_a then saw_a = true end
+                if candidate == fn_b then saw_b = true end
+                if candidate == exec_c then saw_exec = true end
+            end
+            assert(saw_a and not saw_b and not saw_exec)
+
+            local one_hit = filtergc("function", { Environment = env_a, Constants = { "a" } }, true)
+            assert(one_hit == fn_a)
+
+            local all_hits = filtergc("function", { Environment = env_a, IgnoreExecutor = false })
+            local saw_a_all, saw_b_all, saw_exec_all = false, false, false
+            for _, candidate in ipairs(all_hits) do
+                if candidate == fn_a then saw_a_all = true end
+                if candidate == fn_b then saw_b_all = true end
+                if candidate == exec_c then saw_exec_all = true end
+            end
+            assert(saw_a_all and not saw_b_all and saw_exec_all)
+
+            assert(not pcall(filtergc, "function", { Environment = "not-a-table" }))
+            assert(not pcall(filtergc, "function", { Environment = 123 }))
+            assert(not pcall(filtergc, "function", { Environment = false }))
+            assert(not pcall(filtergc, "function", { Environment = newproxy(true) }))
+            assert(not pcall(filtergc, "function", { Environment = function() end }))
+            _G.__env_keep = nil
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+
+    #[test]
+    fn filtergc_function_skips_table_gc_scan() {
+        let lua = Lua::new();
+        super::super::install(&lua).unwrap();
+        lua.load(
+            r#"
+            local calls = {}
+            local old_getgc
+            old_getgc = hookfunction(getgc, function(include_tables)
+                table.insert(calls, include_tables)
+                return old_getgc(include_tables)
+            end)
+            filtergc("function", {})
+            filtergc("table", {})
+            restorefunction(getgc)
+            assert(#calls == 2)
+            assert(calls[1] == false, "function filtergc must pass false to getgc")
+            assert(calls[2] == true, "table filtergc must pass true to getgc")
         "#,
         )
         .exec()
