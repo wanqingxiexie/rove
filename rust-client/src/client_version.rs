@@ -19,7 +19,7 @@ const PLATFORM: &str = "WindowsPlayer";
 const ENDPOINT_HOST: &str = "clientsettings.roblox.com";
 
 /// Used until a live fetch succeeds, and on every later failure.
-pub const FALLBACK_VERSION: &str = "0.748.0.7481526";
+pub const FALLBACK_VERSION: &str = "0.751.0.7511587";
 
 /// How long a fetched version stays good before another attempt.
 const TTL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -127,11 +127,11 @@ mod tests {
 
     #[test]
     fn version_shape_is_strict() {
-        assert!(valid_version("0.748.0.7481526"));
+        assert!(valid_version("0.751.0.7511587"));
         assert!(!valid_version("0.748"));
         assert!(!valid_version("0.748.0."));
         assert!(!valid_version(""));
-        assert!(!valid_version("0.748.0.7481526\n"));
+        assert!(!valid_version("0.751.0.7511587\n"));
         assert!(!valid_version(&"1".repeat(40)));
         assert!(!valid_version("0.748.x.1"));
     }
