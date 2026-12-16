@@ -16,7 +16,7 @@
   "player_join_info_input": {
     "UserId": 123,
     "UserName": "synthetic",
-    "DisplayName": "Rōbot 🤖",
+    "DisplayName": "R\u014dbot \ud83e\udd16",
     "HasVerifiedBadge": false,
     "PartyId": "p",
     "RandomSeed1": -4,
@@ -66,7 +66,7 @@
     "input_join": {
       "UserId": 123,
       "UserName": "synthetic",
-      "DisplayName": "Rōbot 🤖",
+      "DisplayName": "R\u014dbot \ud83e\udd16",
       "HasVerifiedBadge": false,
       "PartyId": "p",
       "RandomSeed1": -4,
@@ -116,7 +116,7 @@
     "player_info": {
       "UserId": 123,
       "UserName": "synthetic",
-      "DisplayName": "Rōbot 🤖",
+      "DisplayName": "R\u014dbot \ud83e\udd16",
       "HasVerifiedBadge": false,
       "PartyId": "p",
       "RandomSeed1": -4,

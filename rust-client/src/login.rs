@@ -18,13 +18,13 @@ const VERSION: u32 = 36;
 /// accepting older builds' values some time after a release (the session is
 /// closed with code 280, "your version of Roblox may be out of date").
 ///
-/// Read from RobloxPlayer 0.751.0.7511587 (macOS arm64, version-946bb971ab374656)
-/// by running the client's own functions in an emulator; the identifier, the
-/// six packet-144 words and ticketChecksum(0) = 0x39BD896A match the 0.751
-/// binary golden vectors, and the ticket checksum permutation is the same one
-/// checked against the client's function for 64 inputs on 0.749. The two
-/// stored words `BUILD_SEED` (C0) and `CHECKSUM_CONSTANT` (C4) have not changed
-/// between 0.747 and 0.751.
+/// Ported from the qinglee binary golden vectors for RobloxPlayer 0.751.0.7511587
+/// (macOS arm64, version-946bb971ab374656): the identifier, the six packet-144
+/// words and ticketChecksum(0) = 0x39BD896A match those vectors, the multiplier
+/// completes the 0.751 flag word 0xF543BBB6, and the ticket checksum permutation
+/// is the same one checked against the client's own function for 64 inputs on
+/// 0.749. The two stored words `BUILD_SEED` (C0) and `CHECKSUM_CONSTANT` (C4)
+/// have not changed between 0.747 and 0.751.
 struct BuildKeys {
     key_rot13: &'static str,
     /// The stored word `A`: first in packet 144 and in the build identifier.
@@ -712,7 +712,7 @@ mod tests {
         for (input, output) in [(0u32, 968_722_794u32), (1, 3_675_050_430), (0x1234_5678, 728_825_920)] {
             assert_eq!(ticket_checksum(input), output);
         }
-        // The rule that repeats A: Rove's previous build (0.749, A = 0xc2fdf7b3) sent it twice.
+        // The rule that repeats A: the previous build (0.750, A = 0xc2fdf7b3) sent it twice.
         let previous = BuildKeys { a: 0xc2fd_f7b3, c8: 0xebff_54be, mix_seed: 0xb76a_7f4f, mix_both_second: 0x47fd_0700, b: 0x844f_9fa4, ..BUILD };
         assert_eq!(protocol_sync_words(&previous), vec![0xc2fd_f7b3, 0xc2fd_f7b3, 0xebff_54be, 0xb76a_7f4f, 0x47fd_0700, 0x844f_9fa4]);
     }
