@@ -122,7 +122,7 @@ def _run_git(
     args: list[str], cwd: Path, check: bool = True, timeout: int = 30
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
-    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env["GIT_TERMINAL_PROMPT"] = "0"
     return subprocess.run(
         ["git", "-c", "core.hooksPath=/dev/null", *args],
         cwd=str(cwd),

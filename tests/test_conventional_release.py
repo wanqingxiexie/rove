@@ -313,7 +313,7 @@ class SemverAndChangelogTests(unittest.TestCase):
 
     def test_zero_commits_since_tag_skips_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            repo = _init_repo(Path(td))
+            repo, _ = _init_repo_with_bare_remote(Path(td))
             _commit(repo, "feat: init")
             _git(repo, "tag", "-a", "v1.0.0", "-m", "v1.0.0")
 
@@ -358,6 +358,7 @@ class SemverAndChangelogTests(unittest.TestCase):
                     str(repo),
                     "--dry-run",
                 ],
+                env=_test_env(),
                 text=True,
                 capture_output=True,
                 timeout=30,
