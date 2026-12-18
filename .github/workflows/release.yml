@@ -19,7 +19,7 @@ on:
         default: false
         required: false
   schedule:
-    - cron: "0 0 * * *"
+    - cron: "17 0 * * *"
 
 permissions:
   contents: write
@@ -42,16 +42,21 @@ jobs:
           fetch-tags: true
 
       - name: Configure git bot identity
+        shell: bash
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Plan and publish release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          BUMP="${{ inputs.bump || 'auto' }}"
-          DRY_RUN="${{ inputs.dry_run || 'false' }}"
+          BUMP="${INPUT_BUMP:-auto}"
+          DRY_RUN="${INPUT_DRY_RUN:-false}"
           ARGS=(release --bump "$BUMP" --initial-limit 100)
           if [ "$DRY_RUN" = "true" ]; then
             ARGS+=(--dry-run)
